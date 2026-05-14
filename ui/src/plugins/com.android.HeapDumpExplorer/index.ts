@@ -17,7 +17,9 @@ import {z} from 'zod';
 import {PerfettoPlugin} from '../../public/plugin';
 import {Trace} from '../../public/trace';
 import {NUM} from '../../trace_processor/query_result';
-import HeapProfilePlugin from '../dev.perfetto.HeapProfile';
+import HeapProfilePlugin, {
+  traceHasTimelineData,
+} from '../dev.perfetto.HeapProfile';
 import {HeapDumpPage} from './heap_dump_page';
 import {HeapDumpExplorerSession} from './session';
 
@@ -66,16 +68,12 @@ export default class implements PerfettoPlugin {
       icon: 'memory',
     });
 
-    if (!(await traceHasTimelineData(ctx))) {
+    if (
+      HeapProfilePlugin.openHeapDumpExplorerByDefaultFlag.get() &&
+      !(await traceHasTimelineData(ctx))
+    ) {
       session.autoNavigated = true;
       ctx.onTraceReady.addListener(() => ctx.navigate('#!/heapdump'));
     }
   }
-}
-
-async function traceHasTimelineData(ctx: Trace): Promise<boolean> {
-  const res = await ctx.engine.query(
-    `SELECT EXISTS(SELECT 1 FROM slice) OR EXISTS(SELECT 1 FROM sched) AS res`,
-  );
-  return res.firstRow({res: NUM}).res > 0;
 }
