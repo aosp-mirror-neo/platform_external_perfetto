@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import './styles.scss';
 import type {PerfettoPlugin} from '../../public/plugin';
 import type {App} from '../../public/app';
 import {showMultiTraceModal} from './multi_trace_modal';
@@ -25,7 +26,7 @@ function openFilePickerAndShowModal() {
   input.style.display = 'none';
   input.addEventListener('change', async () => {
     if (!input.files) return;
-    const files = [...input.files];
+    const files = Array.from(input.files);
     if (files.length > 0) {
       showMultiTraceModal(files);
     }

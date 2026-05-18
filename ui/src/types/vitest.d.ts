@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Stub for CSS/SCSS side-effect imports under jest. Vite handles these in
-// production but jest has no concept of stylesheets — this returns an empty
-// module so `import '../foo.scss'` is a no-op.
-module.exports = {};
+// Pulls in ambient declarations for `test`, `expect`, `describe`, `vi`, etc.
+// vitest.config.mjs has `globals: true` so these are available without
+// importing from 'vitest' in every *_unittest.ts file. Note: type aliases
+// like `Mock` and `Mocked` are NOT injected as globals — those must be
+// imported explicitly: `import type {Mock, Mocked} from 'vitest';`
+/// <reference types="vitest/globals" />

@@ -77,7 +77,6 @@ const __dirname = path.dirname(__filename);
 
 const ROOT_DIR = path.dirname(__dirname); // The repo root.
 const VERSION_SCRIPT = pjoin(ROOT_DIR, 'tools/write_version_header.py');
-const GEN_IMPORTS_SCRIPT = pjoin(ROOT_DIR, 'tools/gen_ui_imports');
 const DEFAULT_PORT = 10000;
 
 const cfg = {
@@ -130,10 +129,6 @@ const RULES = [
   {r: /ui\/src\/assets\/(data_explorer\/node_info\/(.*)[.]md)/, f: copyAssets},
   {r: /buildtools\/typefaces\/(.+[.]woff2)/, f: copyAssets},
   {r: /buildtools\/catapult_trace_viewer\/(.+(js|html))/, f: copyAssets},
-  {
-    r: /ui\/src\/assets\/.+[.]scss|ui\/src\/(?:plugins|core_plugins)\/.+[.]scss/,
-    f: compileScss,
-  },
   {r: /ui\/src\/chrome_extension\/.*/, f: copyExtensionAssets},
   {r: /.*\/dist\/.+\/(?!manifest\.json).*/, f: genServiceWorkerManifestJson},
   {r: /.*\/dist\/.*[.](js|html|css|wasm)$/, f: notifyLiveServer},
@@ -383,11 +378,7 @@ Env-var overrides:
 
     buildWasm(args.no_wasm);
     copySyntaqliteRuntime();
-    generateImports('ui/src/core_plugins', 'all_core_plugins');
-    generateImports('ui/src/plugins', 'all_plugins');
     scanDir('ui/src/assets');
-    scanDir('ui/src/plugins', /[.]scss$/);
-    scanDir('ui/src/core_plugins', /[.]scss$/);
     scanDir('ui/src/chrome_extension');
     scanDir('buildtools/typefaces');
     scanDir('buildtools/catapult_trace_viewer');
@@ -450,7 +441,7 @@ Env-var overrides:
     startServer();
   }
   if (args.run_unittests) {
-    runTests('jest.unittest.config.js');
+    runTests();
   }
 }
 
@@ -458,28 +449,21 @@ Env-var overrides:
 // Build rules
 // -----------
 
-function runTests(cfgFile) {
+function runTests() {
+  // Vitest reads ui/vitest.config.mjs by default. ts is transpiled on the fly
+  // by Vite, so there's no tsc-emitted .js layer involved.
   const args = [
-    // Run jest against the TS sources directly. ts is transpiled on the fly
-    // by @swc/jest (see ui/config/jest.unittest.config.js); there's no
-    // tsc-emitted .js layer any more.
-    '--rootDir',
-    pjoin(ROOT_DIR, 'ui/src'),
-    '--verbose',
-    '--runInBand',
-    '--detectOpenHandles',
-    '--forceExit',
-    '--projects',
-    pjoin(ROOT_DIR, 'ui/config', cfgFile),
+    cfg.watch ? 'watch' : 'run',
+    '--config',
+    pjoin(ROOT_DIR, 'ui/vitest.config.mjs'),
   ];
   if (cfg.testFilter.length > 0) {
     args.push('-t', cfg.testFilter);
   }
   if (cfg.watch) {
-    args.push('--watchAll');
-    addTask(execModule, ['jest', args, {async: true}]);
+    addTask(execModule, ['vitest', args, {async: true}]);
   } else {
-    addTask(execModule, ['jest', args]);
+    addTask(execModule, ['vitest', args]);
   }
 }
 
@@ -536,28 +520,6 @@ function copyUiTestArtifactsAssets(src, dst) {
   addTask(cp, [src, pjoin(cfg.outUiTestArtifactsDir, dst)]);
 }
 
-function compileScss() {
-  const src = pjoin(ROOT_DIR, 'ui/src/assets/perfetto.scss');
-  const dst = pjoin(cfg.outDistDir, 'perfetto.css');
-  // In watch mode, don't exit(1) if scss fails. It can easily happen by
-  // having a typo in the css. It will still print an error.
-  const noErrCheck = !!cfg.watch;
-  const args = [src, dst];
-  if (!cfg.verbose) {
-    args.unshift('--quiet');
-  }
-  addTask(execModule, ['sass', args, {noErrCheck}]);
-  if (cfg.bigtrace) {
-    const srcBt = pjoin(ROOT_DIR, 'ui/src/assets/bigtrace.scss');
-    const dstBt = pjoin(cfg.outBigtraceDistDir, 'bigtrace.css');
-    const argsBt = [srcBt, dstBt];
-    if (!cfg.verbose) {
-      argsBt.unshift('--quiet');
-    }
-    addTask(execModule, ['sass', argsBt, {noErrCheck}]);
-  }
-}
-
 function compileProtos() {
   const dstJs = pjoin(cfg.outGenDir, 'protos.js');
   const dstTs = pjoin(cfg.outGenDir, 'protos.d.ts');
@@ -578,7 +540,7 @@ function compileProtos() {
     '-t',
     'static-module',
     '-w',
-    'commonjs',
+    'es6',
     '-p',
     ROOT_DIR,
     '-o',
@@ -592,19 +554,6 @@ function compileProtos() {
   // pinning a CPU core the whole time.
   const pbtsArgs = ['--no-comments', '-p', ROOT_DIR, '-o', dstTs, dstJs];
   addTask(execModule, ['pbts', pbtsArgs]);
-}
-
-function generateImports(dir, name) {
-  // We have to use the symlink (ui/src/gen) rather than cfg.outGenDir
-  // below since we want to generate the correct relative imports. For example:
-  // ui/src/frontend/foo.ts
-  //    import '../gen/all_plugins.ts';
-  // ui/src/gen/all_plugins.ts (aka ui/out/tsc/gen/all_plugins.ts)
-  //    import '../frontend/some_plugin.ts';
-  const dstTs = pjoin(ROOT_DIR, 'ui/src/gen', name);
-  const inputDir = pjoin(ROOT_DIR, dir);
-  const args = [GEN_IMPORTS_SCRIPT, inputDir, '--out', dstTs];
-  addTask(exec, ['python3', args]);
 }
 
 // Generates a .ts source that defines the VERSION and SCM_REVISION constants.
@@ -998,7 +947,7 @@ function isDistComplete() {
     'frontend_bundle.js',
     'engine_bundle.js',
     'traceconv_bundle.js',
-    'perfetto.css',
+    'frontend.css',
     ...cfg.wasmModules.map((wasmMod) => `${wasmMod}.wasm`),
   ];
   const relPaths = new Set();
