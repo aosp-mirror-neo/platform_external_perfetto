@@ -25,7 +25,7 @@
 #include "perfetto/ext/base/status_or.h"
 #include "perfetto/trace_processor/trace_blob_view.h"
 #include "src/trace_processor/importers/common/clock_tracker.h"
-#include "src/trace_processor/importers/perf/perf_session.h"
+#include "src/trace_processor/importers/perf/perf_invocation.h"
 
 namespace perfetto {
 namespace trace_processor {
@@ -57,6 +57,7 @@ class AuxDataTokenizer {
   virtual ~AuxDataTokenizer();
   virtual base::StatusOr<AuxDataStream*> InitializeAuxDataStream(
       AuxStream* stream) = 0;
+  virtual void OnEventsFullyExtracted() = 0;
 };
 
 // Dummy tokenizer that just discard data.
@@ -79,8 +80,9 @@ class DummyAuxDataTokenizer : public AuxDataTokenizer {
  public:
   explicit DummyAuxDataTokenizer(TraceProcessorContext* context);
   ~DummyAuxDataTokenizer() override;
-  virtual base::StatusOr<AuxDataStream*> InitializeAuxDataStream(
+  base::StatusOr<AuxDataStream*> InitializeAuxDataStream(
       AuxStream* stream) override;
+  void OnEventsFullyExtracted() override;
 
  private:
   DummyAuxDataStream stream_;

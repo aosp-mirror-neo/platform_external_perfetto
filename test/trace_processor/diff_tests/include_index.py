@@ -26,6 +26,7 @@ TRACE_PROCESSOR_TEST_DIR = os.path.dirname(
 sys.path.append(TRACE_PROCESSOR_TEST_DIR)
 
 from diff_tests.metrics.android.tests import AndroidMetrics
+from diff_tests.parser.primes.tests import PrimesTraceParser
 from diff_tests.metrics.camera.tests import Camera
 from diff_tests.metrics.chrome.tests import ChromeMetrics
 from diff_tests.metrics.chrome.tests_args import ChromeArgs
@@ -47,6 +48,7 @@ from diff_tests.metrics.startup.tests_metrics import StartupMetrics
 from diff_tests.metrics.webview.tests import WebView
 from diff_tests.parser.android_fs.tests import AndroidFs
 from diff_tests.parser.android.tests import AndroidParser
+from diff_tests.parser.android.tests_aflags import AndroidAflags
 from diff_tests.parser.android.tests_android_input_event import AndroidInputEvent
 from diff_tests.parser.android.tests_bugreport import AndroidBugreport
 from diff_tests.parser.android.tests_cpu_per_uid import AndroidCpuPerUid
@@ -56,6 +58,7 @@ from diff_tests.parser.android.tests_inputmethod_clients import InputMethodClien
 from diff_tests.parser.android.tests_inputmethod_manager_service import InputMethodManagerService
 from diff_tests.parser.android.tests_inputmethod_service import InputMethodService
 from diff_tests.parser.android.tests_protolog import ProtoLog
+from diff_tests.parser.android.tests_protovm_incremental_tracing import ProtoVmIncrementalTracing
 from diff_tests.parser.android.tests_shell_transitions import ShellTransitions
 from diff_tests.parser.android.tests_surfaceflinger_layers import SurfaceFlingerLayers
 from diff_tests.parser.android.tests_surfaceflinger_transactions import SurfaceFlingerTransactions
@@ -70,10 +73,13 @@ from diff_tests.parser.chrome.tests_memory_snapshots import ChromeMemorySnapshot
 from diff_tests.parser.chrome.tests_v8 import ChromeV8Parser
 from diff_tests.parser.cros.tests import Cros
 from diff_tests.parser.etm.tests import Etm
+from diff_tests.parser.etw.tests import Etw
 from diff_tests.parser.fs.tests import Fs
+from diff_tests.parser.ftrace.adreno_cmdbatch_tests import AdrenoCmdbatch
 from diff_tests.parser.ftrace.block_io_tests import BlockIo
 from diff_tests.parser.ftrace.ftrace_crop_tests import FtraceCrop
 from diff_tests.parser.ftrace.kprobes_tests import Kprobes
+from diff_tests.parser.ftrace.thermal_exynos_tests import ThermalExynos
 from diff_tests.parser.ftrace.generic_ftrace_tests import GenericFtrace
 from diff_tests.parser.ftrace.kernel_trackevent_tests import KernelTrackevent
 from diff_tests.parser.fuchsia.tests import Fuchsia
@@ -85,6 +91,7 @@ from diff_tests.parser.graphics.tests_gpu_trace import GraphicsGpuTrace
 from diff_tests.parser.gzip.tests import Gzip
 from diff_tests.parser.instruments.tests import Instruments
 from diff_tests.parser.json.tests import JsonParser
+from diff_tests.parser.linux.tests import Linux
 from diff_tests.parser.memory.tests import MemoryParser
 from diff_tests.parser.network.tests import NetworkParser
 from diff_tests.parser.parsing.tests import Parsing
@@ -94,6 +101,8 @@ from diff_tests.parser.parsing.tests_rss_stats import ParsingRssStats
 from diff_tests.parser.parsing.tests_sys_stats import ParsingSysStats
 from diff_tests.parser.parsing.tests_traced_stats import ParsingTracedStats
 from diff_tests.parser.perf_text.tests import PerfTextParser
+from diff_tests.parser.pprof.tests_pprof import PprofParser
+from diff_tests.parser.collapsed_stack.tests_collapsed_stack import CollapsedStackParser
 from diff_tests.parser.power.tests_battery_stats import BatteryStats
 from diff_tests.parser.power.tests_energy_breakdown import PowerEnergyBreakdown
 from diff_tests.parser.power.tests_entity_state_residency import EntityStateResidency
@@ -102,12 +111,15 @@ from diff_tests.parser.power.tests_power_rails import PowerPowerRails
 from diff_tests.parser.power.tests_voltage_and_scaling import PowerVoltageAndScaling
 from diff_tests.parser.process_tracking.tests import ProcessTracking
 from diff_tests.parser.profiling.deobfuscation_tests import Deobfuscation
+from diff_tests.parser.profiling.r8_retrace_compat.tests import R8RetraceCompat
 from diff_tests.parser.profiling.tests import Profiling
 from diff_tests.parser.profiling.tests_heap_graph import ProfilingHeapGraph
 from diff_tests.parser.profiling.tests_heap_profiling import ProfilingHeapProfiling
 from diff_tests.parser.profiling.tests_llvm_symbolizer import ProfilingLlvmSymbolizer
 from diff_tests.parser.sched.tests import SchedParser
 from diff_tests.parser.simpleperf.tests import Simpleperf
+from diff_tests.parser.simpleperf_proto.tests import SimpleperfProtoParser
+from diff_tests.parser.smaps.tests import SmapsParser
 from diff_tests.parser.smoke.tests import Smoke
 from diff_tests.parser.smoke.tests_compute_metrics import SmokeComputeMetrics
 from diff_tests.parser.smoke.tests_json import SmokeJson
@@ -123,7 +135,9 @@ from diff_tests.stdlib.android.frames_tests import Frames
 from diff_tests.stdlib.android.gpu import AndroidGpu
 from diff_tests.stdlib.android.heap_graph_tests import HeapGraph
 from diff_tests.stdlib.android.heap_profile_tests import HeapProfile
+from diff_tests.stdlib.prelude.unhex import UnHex
 from diff_tests.stdlib.android.memory import AndroidMemory
+from diff_tests.stdlib.android.network_packets import AndroidNetworkPackets
 from diff_tests.stdlib.android.startups_tests import Startups
 from diff_tests.stdlib.android.sysui_cujs_test import SystemUICujs
 from diff_tests.stdlib.android.bitmaps import AndroidBitmaps
@@ -132,39 +146,51 @@ from diff_tests.stdlib.chrome.chrome_stdlib_testsuites import CHROME_STDLIB_TEST
 from diff_tests.stdlib.counters.tests import StdlibCounterIntervals
 from diff_tests.stdlib.dynamic_tables.tests import DynamicTables
 from diff_tests.stdlib.export.tests import ExportTests
-from diff_tests.stdlib.graphs.critical_path_tests import CriticalPathTests
 from diff_tests.stdlib.graphs.dominator_tree_tests import DominatorTree
 from diff_tests.stdlib.graphs.partition_tests import GraphPartitionTests
 from diff_tests.stdlib.graphs.scan_tests import GraphScanTests
 from diff_tests.stdlib.graphs.search_tests import GraphSearchTests
+from diff_tests.stdlib.intervals.create_intervals_tests import CreateIntervals
+from diff_tests.stdlib.intervals.fill_gaps_tests import IntervalsFillGaps
 from diff_tests.stdlib.intervals.intersect_tests import IntervalsIntersect
 from diff_tests.stdlib.intervals.tests import StdlibIntervals
 from diff_tests.stdlib.linux.cpu import LinuxCpu
 from diff_tests.stdlib.linux.memory import Memory
 from diff_tests.stdlib.linux.tests import LinuxTests
+from diff_tests.stdlib.metasql.tests import StdlibMetasql
 from diff_tests.stdlib.pixel.tests import PixelStdlib
 from diff_tests.stdlib.pkvm.tests import Pkvm
+from diff_tests.stdlib.prelude.args_functions_tests import ArgsFunctions
 from diff_tests.stdlib.prelude.math_functions_tests import PreludeMathFunctions
+from diff_tests.stdlib.prelude.package_lookup_tests import PackageLookup
 from diff_tests.stdlib.prelude.pprof_functions_tests import PreludePprofFunctions
 from diff_tests.stdlib.prelude.regexp_extract import RegexpExtract
+from diff_tests.stdlib.prelude.regexp_replace_simple import RegexpReplaceSimple
 from diff_tests.stdlib.prelude.slices_tests import PreludeSlices
 from diff_tests.stdlib.prelude.window_functions_tests import PreludeWindowFunctions
 from diff_tests.stdlib.sched.tests import StdlibSched
 from diff_tests.stdlib.slices.tests import Slices
+from diff_tests.stdlib.slices.tests_stack import SlicesStack
 from diff_tests.stdlib.span_join.tests_left_join import SpanJoinLeftJoin
 from diff_tests.stdlib.span_join.tests_outer_join import SpanJoinOuterJoin
 from diff_tests.stdlib.span_join.tests_regression import SpanJoinRegression
 from diff_tests.stdlib.span_join.tests_smoke import SpanJoinSmoke
+from diff_tests.stdlib.stacks.tests import Stacks
 from diff_tests.stdlib.symbolize.tests import Symbolize
 from diff_tests.stdlib.tests import StdlibSmoke
 from diff_tests.stdlib.timestamps.tests import Timestamps
 from diff_tests.stdlib.traced.stats import TracedStats
+from diff_tests.stdlib.trees.table_conversion_tests import TreeRoundtrip
+from diff_tests.stdlib.trees.tree_filter_tests import TreeFilter
+from diff_tests.stdlib.trees.tree_propagate_tests import TreePropagate
 from diff_tests.stdlib.viz.tests import Viz
 from diff_tests.stdlib.wattson.tests import WattsonStdlib
 from diff_tests.syntax.filtering_tests import PerfettoFiltering
 from diff_tests.syntax.function_tests import PerfettoFunction
 from diff_tests.syntax.include_tests import PerfettoInclude
 from diff_tests.syntax.macro_tests import PerfettoMacro
+from diff_tests.syntax.stdlib_docs_tests import StdlibDocs
+from diff_tests.syntax.structured_query_tests import StructuredQueryTests
 from diff_tests.syntax.table_function_tests import PerfettoTableFunction
 from diff_tests.syntax.table_tests import PerfettoTable
 from diff_tests.syntax.view_tests import PerfettoView
@@ -179,6 +205,7 @@ sys.path.pop()
 def fetch_all_diff_tests(
     index_path: str) -> List[Tuple[str, 'testing.DiffTestBlueprint']]:
   parser_tests = [
+      AndroidAflags,
       AndroidBugreport,
       AndroidCpuPerUid,
       AndroidDumpstate,
@@ -192,7 +219,9 @@ def fetch_all_diff_tests(
       ChromeV8Parser,
       Cros,
       Deobfuscation,
+      R8RetraceCompat,
       Etm,
+      Etw,
       Fs,
       Fuchsia,
       GenericFtrace,
@@ -202,6 +231,7 @@ def fetch_all_diff_tests(
       GraphicsParser,
       JsonParser,
       KernelTrackevent,
+      Linux,
       MemoryParser,
       NetworkParser,
       BatteryStats,
@@ -217,6 +247,8 @@ def fetch_all_diff_tests(
       ProfilingLlvmSymbolizer,
       SchedParser,
       Simpleperf,
+      SimpleperfProtoParser,
+      SmapsParser,
       StdlibSched,
       Smoke,
       SmokeComputeMetrics,
@@ -230,6 +262,7 @@ def fetch_all_diff_tests(
       SurfaceFlingerTransactions,
       ShellTransitions,
       ProtoLog,
+      ProtoVmIncrementalTracing,
       ViewCapture,
       WindowManager,
       TrackEvent,
@@ -240,9 +273,11 @@ def fetch_all_diff_tests(
       ParsingRssStats,
       ParsingSysStats,
       ParsingMemoryCounters,
+      AdrenoCmdbatch,
       BlockIo,
       FtraceCrop,
       Kprobes,
+      ThermalExynos,
       ParsingTracedStats,
       Zip,
       AndroidInputEvent,
@@ -252,6 +287,9 @@ def fetch_all_diff_tests(
       ArtHprofParser,
       ArtMethodParser,
       PerfTextParser,
+      PprofParser,
+      CollapsedStackParser,
+      PrimesTraceParser,
   ]
 
   metrics_tests = [
@@ -279,17 +317,21 @@ def fetch_all_diff_tests(
 
   stdlib_tests = [
       AndroidMemory,
+      AndroidNetworkPackets,
       AndroidGpu,
       AndroidStdlib,
       AndroidBitmaps,
+      ArgsFunctions,
       CpuClusters,
       Battery,
       DesktopMode,
       LinuxCpu,
       LinuxTests,
       DominatorTree,
-      CriticalPathTests,
       GraphScanTests,
+      TreeRoundtrip,
+      TreeFilter,
+      TreePropagate,
       ExportTests,
       Frames,
       GraphSearchTests,
@@ -297,22 +339,30 @@ def fetch_all_diff_tests(
       StdlibCounterIntervals,
       DynamicTables,
       Memory,
+      PackageLookup,
       PreludeMathFunctions,
       HeapGraph,
+      UnHex,
       PreludePprofFunctions,
       PreludeWindowFunctions,
       RegexpExtract,
+      RegexpReplaceSimple,
       Pkvm,
       PreludeSlices,
       StdlibSmoke,
       Slices,
+      SlicesStack,
       SpanJoinLeftJoin,
       SpanJoinOuterJoin,
       SpanJoinRegression,
       SpanJoinSmoke,
-      StdlibIntervals,
-      SystemUICujs,
+      Stacks,
+      CreateIntervals,
+      IntervalsFillGaps,
       IntervalsIntersect,
+      StdlibIntervals,
+      StdlibMetasql,
+      SystemUICujs,
       Startups,
       Timestamps,
       TracedStats,
@@ -330,6 +380,8 @@ def fetch_all_diff_tests(
       PerfettoTable,
       PerfettoTableFunction,
       PerfettoView,
+      StdlibDocs,
+      StructuredQueryTests,
   ]
 
   tables_tests = [

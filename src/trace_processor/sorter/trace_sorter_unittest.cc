@@ -28,9 +28,10 @@
 #include "perfetto/ext/base/string_view.h"
 #include "perfetto/trace_processor/trace_blob.h"
 #include "perfetto/trace_processor/trace_blob_view.h"
+#include "src/trace_processor/importers/common/global_stats_tracker.h"
+#include "src/trace_processor/importers/common/machine_tracker.h"
 #include "src/trace_processor/importers/common/parser_types.h"
-#include "src/trace_processor/importers/proto/packet_sequence_state_generation.h"
-#include "src/trace_processor/importers/proto/proto_importer_module.h"
+#include "src/trace_processor/importers/common/stats_tracker.h"
 #include "src/trace_processor/storage/stats.h"
 #include "src/trace_processor/storage/trace_storage.h"
 #include "src/trace_processor/types/trace_processor_context.h"
@@ -41,7 +42,6 @@ namespace {
 
 using ::testing::_;
 using ::testing::InSequence;
-using ::testing::Invoke;
 using ::testing::MockFunction;
 using ::testing::NiceMock;
 
@@ -69,6 +69,14 @@ class TraceSorterTest : public ::testing::Test {
   TraceSorterTest() : test_buffer_(TraceBlob::Allocate(8)) {
     storage_ = new NiceMock<MockTraceStorage>();
     context_.storage.reset(storage_);
+    context_.global_stats_tracker =
+        std::make_unique<GlobalStatsTracker>(context_.storage.get());
+    context_.trace_state =
+        TraceProcessorContextPtr<TraceProcessorContext::TraceState>::MakeRoot(
+            TraceProcessorContext::TraceState{TraceId{0}});
+    context_.machine_tracker =
+        std::make_unique<MachineTracker>(&context_, kDefaultMachineId);
+    context_.stats_tracker = std::make_unique<StatsTracker>(&context_);
     CreateSorter();
   }
 
@@ -245,8 +253,10 @@ TEST_F(TraceSorterTest, OutOfOrder) {
   context_.sorter->NotifyReadBufferEvent();
 
   // We should also increment the stat that this was out of order.
-  const auto& stats = context_.storage->stats();
-  ASSERT_EQ(stats[stats::sorter_push_event_out_of_order].value, 1);
+  ASSERT_EQ(
+      context_.global_stats_tracker->GetStats(
+          std::nullopt, std::nullopt, stats::sorter_push_event_out_of_order),
+      1);
 
   // Third packet should not be pushed through.
   context_.sorter->NotifyFlushEvent();
@@ -256,7 +266,10 @@ TEST_F(TraceSorterTest, OutOfOrder) {
   context_.sorter->ExtractEventsForced();
 
   // We should also increment the stat that this was out of order.
-  ASSERT_EQ(stats[stats::sorter_push_event_out_of_order].value, 2);
+  ASSERT_EQ(
+      context_.global_stats_tracker->GetStats(
+          std::nullopt, std::nullopt, stats::sorter_push_event_out_of_order),
+      2);
 }
 
 // Simulates a random stream of ftrace events happening on random CPUs.
@@ -275,7 +288,7 @@ TEST_F(TraceSorterTest, MultiQueueSorting) {
 
     EXPECT_CALL(*sink_ptr, MockParse(_, _))
         .WillRepeatedly(
-            Invoke([&expectations](int64_t timestamp, FtraceEventData ftrace) {
+            [&expectations](int64_t timestamp, FtraceEventData ftrace) {
               EXPECT_EQ(expectations.begin()->first, timestamp);
               auto& cpus = expectations.begin()->second;
               bool cpu_found = false;
@@ -289,7 +302,7 @@ TEST_F(TraceSorterTest, MultiQueueSorting) {
               if (cpus.empty())
                 expectations.erase(expectations.begin());
               EXPECT_TRUE(cpu_found);
-            }));
+            });
   }
 
   // Allocate a 1000 byte trace blob and push one byte chunks to be sorted with

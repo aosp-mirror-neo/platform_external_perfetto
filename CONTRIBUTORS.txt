@@ -42,3 +42,21 @@ Power analysis in Trace Processor and UI:
 
 Advanced query/data features in UI:
   Alexander Timin <alexander@timin.me> - @altimin
+
+Rust SDK:
+  David Reveman <reveman@meta.com> - @dreveman
+
+Standard library, data explorer and UI:
+  Anna Mayzner <mayzneranna@gmail.com> - @mayzner
+
+
+Community maintainers
+---------------------
+Maintainers for community-maintained code found in contrib/ directory.
+
+See /rfcs/0007-community-maintained-code.md for details.
+
+Rust SDK maintainers:
+  David Reveman <reveman@meta.com> - @dreveman
+  Jonathan Bailey <jb0@meta.com> - @jon-rv
+  Elisa Tai <elisatai@meta.com> - @zytyz

@@ -12,225 +12,313 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import './styles.scss';
+import {addWattsonThreadTrack} from './wattson_thread_utils';
+import type {App} from '../../public/app';
 import {createAggregationTab} from '../../components/aggregation_adapter';
-import {
-  BaseCounterTrack,
-  CounterOptions,
-} from '../../components/tracks/base_counter_track';
-import {createQuerySliceTrack} from '../../components/tracks/query_slice_track';
-import {PerfettoPlugin} from '../../public/plugin';
-import {Trace} from '../../public/trace';
+import {CounterTrack} from '../../components/tracks/counter_track';
+import {SliceTrack} from '../../components/tracks/slice_track';
+import type {PerfettoPlugin} from '../../public/plugin';
+import type {Trace} from '../../public/trace';
 import {SLICE_TRACK_KIND} from '../../public/track_kinds';
 import {TrackNode} from '../../public/workspace';
-import {Engine} from '../../trace_processor/engine';
-import {NUM} from '../../trace_processor/query_result';
+import type {Engine} from '../../trace_processor/engine';
+import SchedPlugin from '../dev.perfetto.Sched';
+import {SourceDataset} from '../../trace_processor/dataset';
+import {LONG, LONG_NULL, NUM, STR} from '../../trace_processor/query_result';
+import type {RouteArgs} from '../../public/route_schema';
 import {WattsonEstimateSelectionAggregator} from './estimate_aggregator';
-import {WattsonPackageSelectionAggregator} from './package_aggregator';
+import {
+  WattsonCpuPackageSelectionAggregator,
+  WattsonGpuPackageSelectionAggregator,
+} from './package_aggregator';
 import {WattsonProcessSelectionAggregator} from './process_aggregator';
 import {WattsonThreadSelectionAggregator} from './thread_aggregator';
 import {
   CPUSS_ESTIMATE_TRACK_KIND,
   GPUSS_ESTIMATE_TRACK_KIND,
+  TPUSS_ESTIMATE_TRACK_KIND,
 } from './track_kinds';
+import {createCpuWarnings, missingWattsonCpuConfigs} from './warning';
 
-export default class implements PerfettoPlugin {
+const WINDOW_MAP: Record<string, string> = {
+  perfetto_wattson_markers: 'markers',
+  perfetto_wattson_trace: 'trace',
+  perfetto_wattson_apps: 'atrace_apps',
+  perfetto_wattson_app_startup: 'app_startup',
+};
+
+export default class Wattson implements PerfettoPlugin {
   static readonly id = `org.kernel.Wattson`;
+  static readonly dependencies = [SchedPlugin];
+  public static windowsOfInterest = new Set<string>();
+
+  static onActivate(_app: App, args: RouteArgs): void {
+    const metrics: string[] = [];
+    if (typeof args.metrics === 'string') {
+      metrics.push(...args.metrics.split('--'));
+    }
+    Wattson.updateWindowsOfInterest(metrics);
+  }
 
   async onTraceLoad(ctx: Trace): Promise<void> {
-    const markersSupported = await hasWattsonMarkersSupport(ctx.engine);
-    const cpuSupported = await hasWattsonCpuSupport(ctx.engine);
-    const gpuSupported = await hasWattsonGpuSupport(ctx.engine);
+    const [
+      markersSupported,
+      cpuSupported,
+      gpuSupported,
+      tpuSupported,
+      realCpuIdleCounters,
+    ] = await Promise.all([
+      hasWattsonMarkersSupport(ctx.engine),
+      hasWattsonCpuSupport(ctx.engine),
+      hasWattsonGpuSupport(ctx.engine),
+      hasWattsonTpuSupport(ctx.engine),
+      hasCpuIdleCounters(ctx.engine),
+    ]);
+
+    const missingEvents = markersSupported
+      ? await missingWattsonCpuConfigs(ctx.engine)
+      : [];
 
     // Short circuit if Wattson is not supported for this Perfetto trace
-    if (!(markersSupported || cpuSupported || gpuSupported)) return;
+    if (!(markersSupported || cpuSupported || gpuSupported || tpuSupported)) {
+      return;
+    }
+
+    // Register selection aggregators that are common to all subsystems.
+    ctx.selection.registerAreaSelectionTab(
+      createAggregationTab(ctx, new WattsonEstimateSelectionAggregator()),
+    );
 
     const group = new TrackNode({name: 'Wattson', isSummary: true});
-    ctx.workspace.addChildInOrder(group);
+    ctx.defaultWorkspace.addChildInOrder(group);
 
     if (markersSupported) {
       await addWattsonMarkersElements(ctx, group);
     }
-    if (cpuSupported) {
-      await addWattsonCpuElements(ctx, group);
+    if (cpuSupported || markersSupported) {
+      await addWattsonCpuElements(
+        ctx,
+        group,
+        missingEvents,
+        realCpuIdleCounters,
+      );
     }
     if (gpuSupported) {
       await addWattsonGpuElements(ctx, group);
     }
+    if (tpuSupported) {
+      await addWattsonTpuElements(ctx, group);
+    }
+
+    if (Wattson.windowsOfInterest.size > 0) {
+      await this.pinThreadPowerTracks(ctx);
+      Wattson.windowsOfInterest.clear();
+    }
+  }
+
+  async pinThreadPowerTracks(ctx: Trace) {
+    if (Wattson.windowsOfInterest.size === 0) return;
+
+    // Gather all utids from all windows
+    const windowQueries = Array.from(Wattson.windowsOfInterest)
+      .map((window) => {
+        const suffix = WINDOW_MAP[window];
+        if (suffix === undefined) return undefined;
+        return `
+          INCLUDE PERFETTO MODULE wattson.aggregation;
+          INCLUDE PERFETTO MODULE wattson.windows;
+
+          SELECT utid
+          FROM wattson_threads_aggregation!(wattson_window_${suffix})
+          GROUP BY utid
+          ORDER BY SUM(total_mws) DESC
+          LIMIT 3
+        `;
+      })
+      .filter((q): q is string => q !== undefined);
+
+    const queryResults = await Promise.all(
+      windowQueries.map((q) => ctx.engine.query(q)),
+    );
+
+    const utidsToPin = new Set<number>();
+    for (const result of queryResults) {
+      const it = result.iter({utid: NUM});
+      for (; it.valid(); it.next()) {
+        utidsToPin.add(it.utid);
+      }
+    }
+
+    // Only add tracks of unique utids
+    for (const utid of utidsToPin) {
+      await addWattsonThreadTrack(ctx, utid, {pin: true, scrollTo: false});
+    }
+  }
+
+  public static updateWindowsOfInterest(metrics: string[]) {
+    for (const metric of metrics) {
+      for (const key of Object.keys(WINDOW_MAP)) {
+        if (metric.includes(key)) {
+          Wattson.windowsOfInterest.add(key);
+        }
+      }
+    }
   }
 }
 
-class WattsonSubsystemEstimateTrack extends BaseCounterTrack {
-  readonly queryKey: string;
-  readonly yRangeKey: string;
+function makeWattsonEstimateTrack(
+  trace: Trace,
+  uri: string,
+  queryKey: string,
+  yRangeKey: string,
+): CounterTrack {
+  return CounterTrack.create({
+    trace,
+    uri,
+    sqlSource: `SELECT ts, ${queryKey} AS value FROM _system_state_${queryKey}`,
+    unit: 'mW',
+    yRangeSharingKey: yRangeKey,
+    onInit: async () => {
+      await trace.engine.query(
+        `INCLUDE PERFETTO MODULE wattson.ui.continuous_estimates;`,
+      );
+    },
+  });
+}
 
-  constructor(trace: Trace, uri: string, queryKey: string, yRangeKey: string) {
-    super(trace, uri);
-    this.queryKey = queryKey;
-    this.yRangeKey = yRangeKey;
-  }
-
-  async onInit() {
-    await this.engine.query(
-      `INCLUDE PERFETTO MODULE wattson.ui.continuous_estimates;`,
-    );
-  }
-
-  protected getDefaultCounterOptions(): CounterOptions {
-    const options = super.getDefaultCounterOptions();
-    options.yRangeSharingKey = this.yRangeKey;
-    options.unit = `mW`;
-    return options;
-  }
-
-  getSqlSource() {
-    return `
-      SELECT ts, ${this.queryKey} AS value
-      FROM _system_state_${this.queryKey}
-    `;
-  }
+async function hasCpuIdleCounters(engine: Engine): Promise<boolean> {
+  const result = await engine.query(`
+    SELECT EXISTS (
+      SELECT 1
+      FROM cpu_counter_track
+      WHERE type = 'cpu_idle'
+    ) AS supported
+  `);
+  return !!result.firstRow({supported: NUM}).supported;
 }
 
 async function hasWattsonMarkersSupport(engine: Engine): Promise<boolean> {
-  const checkValue = await engine.query(`
-      INCLUDE PERFETTO MODULE wattson.utils;
-      SELECT COUNT(*) as numRows from _wattson_markers_window
+  const result = await engine.query(`
+    INCLUDE PERFETTO MODULE wattson.windows;
+    SELECT EXISTS (
+      SELECT 1 FROM wattson_window_markers
+    ) AS supported
   `);
-  return checkValue.firstRow({numRows: NUM}).numRows > 0;
+  return !!result.firstRow({supported: NUM}).supported;
 }
 
 async function hasWattsonCpuSupport(engine: Engine): Promise<boolean> {
-  // These tables are hard requirements and are the bare minimum needed for
-  // Wattson to run, so check that these tables are populated
-  const queryChecks: string[] = [
-    `
+  const result = await engine.query(`
     INCLUDE PERFETTO MODULE wattson.device_infos;
-    SELECT COUNT(*) as numRows FROM _wattson_device
-    `,
-    `
-    INCLUDE PERFETTO MODULE linux.cpu.frequency;
-    SELECT COUNT(*) as numRows FROM cpu_frequency_counters
-    `,
-    `
-    INCLUDE PERFETTO MODULE linux.cpu.idle;
-    SELECT COUNT(*) as numRows FROM cpu_idle_counters
-    `,
-  ];
-  for (const queryCheck of queryChecks) {
-    const checkValue = await engine.query(queryCheck);
-    if (checkValue.firstRow({numRows: NUM}).numRows === 0) return false;
-  }
-
-  return true;
+    SELECT
+      EXISTS (SELECT 1 FROM _wattson_device) as device,
+      EXISTS (SELECT 1 FROM cpu_counter_track WHERE type = 'cpu_frequency') as freq,
+      EXISTS (SELECT 1 FROM cpu_counter_track WHERE type = 'cpu_idle') as idle
+  `);
+  const row = result.firstRow({device: NUM, freq: NUM, idle: NUM});
+  return !!row.device && !!row.freq && !!row.idle;
 }
 
 async function hasWattsonGpuSupport(engine: Engine): Promise<boolean> {
-  // These tables are hard requirements and are the bare minimum needed for
-  // Wattson to run, so check that these tables are populated
-  const queryChecks: string[] = [
-    `
+  const result = await engine.query(`
     INCLUDE PERFETTO MODULE android.gpu.frequency;
-    SELECT COUNT(*) as numRows FROM android_gpu_frequency
-    `,
-    `
-    INCLUDE PERFETTO MODULE android.gpu.mali_power_state;
-    SELECT COUNT(*) as numRows FROM android_mali_gpu_power_state
-    `,
-  ];
-  for (const queryCheck of queryChecks) {
-    const checkValue = await engine.query(queryCheck);
-    if (checkValue.firstRow({numRows: NUM}).numRows === 0) return false;
-  }
+    INCLUDE PERFETTO MODULE wattson.gpu.freq_idle;
+    INCLUDE PERFETTO MODULE wattson.curves.utils;
+    SELECT
+      EXISTS (SELECT 1 FROM android_gpu_frequency) as freq,
+      EXISTS (SELECT 1 FROM _gpu_power_state) as idle,
+      EXISTS (SELECT 1 FROM _gpu_filtered_curves) as has_curves
+  `);
+  const row = result.firstRow({freq: NUM, idle: NUM, has_curves: NUM});
+  return !!row.freq && !!row.idle && !!row.has_curves;
+}
 
-  return true;
+async function hasWattsonTpuSupport(engine: Engine): Promise<boolean> {
+  const result = await engine.query(`
+    INCLUDE PERFETTO MODULE wattson.tpu.freq_idle;
+    SELECT EXISTS (
+      SELECT 1 FROM _tpu_freq WHERE dur IS NOT NULL
+    ) AS supported
+  `);
+  return !!result.firstRow({supported: NUM}).supported;
 }
 
 async function addWattsonMarkersElements(ctx: Trace, group: TrackNode) {
   const uri = `/wattson/markers_window`;
-  const track = await createQuerySliceTrack({
+  const track = await SliceTrack.createMaterialized({
     trace: ctx,
     uri,
-    data: {
-      sqlSource: `SELECT ts, dur, name FROM _wattson_markers_window`,
-    },
+    dataset: new SourceDataset({
+      schema: {
+        ts: LONG,
+        dur: LONG_NULL,
+        name: STR,
+      },
+      src: '_wattson_markers_window',
+    }),
+    // Use default details panel
   });
   ctx.tracks.registerTrack({
     uri,
     tags: {
-      kind: SLICE_TRACK_KIND,
+      kinds: [SLICE_TRACK_KIND],
     },
     renderer: track,
   });
   group.addChildInOrder(new TrackNode({uri, name: 'Wattson markers window'}));
 }
 
-async function addWattsonCpuElements(ctx: Trace, group: TrackNode) {
-  // ctx.traceInfo.cpus contains all cpus seen from all events. Filter the set
-  // if it's seen in sched slices.
-  const queryRes = await ctx.engine.query(
-    `select distinct ucpu from sched order by ucpu;`,
-  );
-  const ucpus = new Set<number>();
-  for (
-    const it = queryRes.iter({ucpu: NUM});
-    it.valid() as boolean;
-    it.next()
-  ) {
-    ucpus.add(it.ucpu);
-  }
+async function addWattsonCpuElements(
+  ctx: Trace,
+  group: TrackNode,
+  missingEvents: string[],
+  hasCpuIdleCounters: boolean,
+) {
+  const warningDesc = createCpuWarnings(missingEvents, hasCpuIdleCounters);
 
   // CPUs estimate as part of CPU subsystem
-  const cpus = ctx.traceInfo.cpus.filter((cpu) => ucpus.has(cpu.ucpu));
-  for (const cpu of cpus) {
-    const queryKey = `cpu${cpu.ucpu}_mw`;
-    const uri = `/wattson/cpu_subsystem_estimate_cpu${cpu.ucpu}`;
+  const estimateSuffix = `${hasCpuIdleCounters ? '' : ' crude'} estimate`;
+  const cpuResult = await ctx.engine.query(
+    `SELECT cpu FROM cpu WHERE machine_id = 0`,
+  );
+  const it = cpuResult.iter({cpu: NUM});
+  for (; it.valid(); it.next()) {
+    const queryKey = `cpu${it.cpu}_mw`;
+    const uri = `/wattson/cpu_subsystem_estimate_cpu${it.cpu}`;
     ctx.tracks.registerTrack({
       uri,
-      renderer: new WattsonSubsystemEstimateTrack(
-        ctx,
-        uri,
-        queryKey,
-        `CpuSubsystem`,
-      ),
+      description: () => warningDesc,
+      renderer: makeWattsonEstimateTrack(ctx, uri, queryKey, `CpuSubsystem`),
       tags: {
-        kind: CPUSS_ESTIMATE_TRACK_KIND,
-        wattson: `CPU${cpu.ucpu}`,
-        groupName: `Wattson`,
+        kinds: [CPUSS_ESTIMATE_TRACK_KIND],
+        wattson: `CPU${it.cpu}`,
       },
     });
     group.addChildInOrder(
       new TrackNode({
         uri,
-        name: `Cpu${cpu.toString()} Estimate`,
+        name: `Cpu${it.cpu}${estimateSuffix}`,
       }),
     );
   }
 
   const uri = `/wattson/cpu_subsystem_estimate_dsu_scu`;
-  const title = `DSU/SCU Estimate`;
   ctx.tracks.registerTrack({
     uri,
-    renderer: new WattsonSubsystemEstimateTrack(
-      ctx,
-      uri,
-      `dsu_scu_mw`,
-      `CpuSubsystem`,
-    ),
+    renderer: makeWattsonEstimateTrack(ctx, uri, `dsu_scu_mw`, `CpuSubsystem`),
     tags: {
-      kind: CPUSS_ESTIMATE_TRACK_KIND,
+      kinds: [CPUSS_ESTIMATE_TRACK_KIND],
       wattson: 'Dsu_Scu',
-      groupName: `Wattson`,
     },
   });
-  group.addChildInOrder(new TrackNode({uri, name: title}));
+  group.addChildInOrder(new TrackNode({uri, name: `DSU/SCU${estimateSuffix}`}));
 
   // Register selection aggregators.
-  // NOTE: the registration order matters because the laste two aggregators
-  // depend on views created by the first two.
+  // NOTE: The registration order matters because subsequent aggregators
+  // (Process, Package) depend on views created by Thread aggregator
   ctx.selection.registerAreaSelectionTab(
-    createAggregationTab(ctx, new WattsonEstimateSelectionAggregator()),
-  );
-  ctx.selection.registerAreaSelectionTab(
-    createAggregationTab(ctx, new WattsonThreadSelectionAggregator()),
+    createAggregationTab(ctx, new WattsonThreadSelectionAggregator(ctx)),
   );
   ctx.selection.registerAreaSelectionTab(
     createAggregationTab(ctx, new WattsonProcessSelectionAggregator()),
@@ -238,7 +326,7 @@ async function addWattsonCpuElements(ctx: Trace, group: TrackNode) {
 
   if (await isProcessMetadataPresent(ctx.engine)) {
     ctx.selection.registerAreaSelectionTab(
-      createAggregationTab(ctx, new WattsonPackageSelectionAggregator()),
+      createAggregationTab(ctx, new WattsonCpuPackageSelectionAggregator()),
     );
   }
 }
@@ -256,17 +344,28 @@ async function addWattsonGpuElements(ctx: Trace, group: TrackNode) {
   const id = `/wattson/gpu_subsystem_estimate`;
   ctx.tracks.registerTrack({
     uri: id,
-    renderer: new WattsonSubsystemEstimateTrack(
-      ctx,
-      id,
-      `gpu_mw`,
-      `GpuSubsystem`,
-    ),
+    renderer: makeWattsonEstimateTrack(ctx, id, `gpu_mw`, `GpuSubsystem`),
     tags: {
-      kind: GPUSS_ESTIMATE_TRACK_KIND,
+      kinds: [GPUSS_ESTIMATE_TRACK_KIND],
       wattson: 'Gpu',
-      groupName: `Wattson`,
     },
   });
   group.addChildInOrder(new TrackNode({uri: id, name: `GPU Estimate`}));
+
+  ctx.selection.registerAreaSelectionTab(
+    createAggregationTab(ctx, new WattsonGpuPackageSelectionAggregator()),
+  );
+}
+
+async function addWattsonTpuElements(ctx: Trace, group: TrackNode) {
+  const id = `/wattson/tpu_subsystem_estimate`;
+  ctx.tracks.registerTrack({
+    uri: id,
+    renderer: makeWattsonEstimateTrack(ctx, id, `tpu_mw`, `TpuSubsystem`),
+    tags: {
+      kinds: [TPUSS_ESTIMATE_TRACK_KIND],
+      wattson: 'Tpu',
+    },
+  });
+  group.addChildInOrder(new TrackNode({uri: id, name: `TPU Estimate`}));
 }

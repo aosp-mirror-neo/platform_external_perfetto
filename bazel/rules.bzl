@@ -31,6 +31,7 @@ def default_cc_args():
         "includes": ["include"],
         "linkopts": select({
             "@perfetto//bazel:os_linux": ["-ldl", "-lrt", "-lpthread"],
+            "@perfetto//bazel:os_freebsd": ["-ldl", "-lrt", "-lpthread"],
             "@perfetto//bazel:os_osx": [],
             "@perfetto//bazel:os_windows": ["ws2_32.lib"],
             "//conditions:default": ["-ldl"],
@@ -86,6 +87,11 @@ def perfetto_java_proto_library(**kwargs):
 def perfetto_java_lite_proto_library(**kwargs):
     if not _rule_override("java_lite_proto_library", **kwargs):
         native.java_lite_proto_library(**kwargs)
+
+# Unlike the other rules, this is an noop by default because Bazel does not
+# support Go proto libraries.
+def perfetto_dart_proto_library(**kwargs):
+    _rule_override("dart_proto_library", **kwargs)
 
 # Unlike the other rules, this is an noop by default because Bazel does not
 # support Go proto libraries.
@@ -329,20 +335,38 @@ def perfetto_proto_descriptor(name, deps, outs, **kwargs):
     if not _rule_override("proto_descriptor_gen", **args):
         proto_descriptor_gen(**args)
 
-# Generator .descriptor.h from protos
-def perfetto_cc_proto_descriptor(name, deps, outs, **kwargs):
+# Generic codegen: run `script` over `deps` to emit a single C++ header file.
+# The script is expected to accept `--output <path>` followed by optional
+# script-specific flags (passed via `args`) and the input files. It writes a
+# `constexpr std::array<uint8_t, N>` (typically by calling
+# python/tools/cpp_blob_emitter.py).
+def perfetto_label(label):
+    """Resolves a perfetto-relative label against PERFETTO_CONFIG.root.
+
+    Pass labels in either `"package:target"` (for sub-packages) or
+    `":target"` (for the perfetto root package) form. Handles the slash
+    handling for standalone (`root = "//"`) vs embedded
+    (`root = "//path/to/perfetto"`, no trailing slash) builds.
+    """
+    if PERFETTO_CONFIG.root[:2] != "//":
+        fail("Expected PERFETTO_CONFIG.root to start with //")
+    if label.startswith(":") or PERFETTO_CONFIG.root == "//":
+        return PERFETTO_CONFIG.root + label
+    return PERFETTO_CONFIG.root + "/" + label
+
+def perfetto_cpp_blob_header(name, script, deps, outs, args = [], **kwargs):
+    # `script` is a relative perfetto label resolved via `perfetto_label` so
+    # the rule works in standalone and embedded builds.
+    resolved_script = perfetto_label(script)
+
     cmd = [
-        "$(location gen_cc_proto_descriptor_py)",
-        "--cpp_out=$@",
-        "--gen_dir=$(GENDIR)",
-        "$<",
-    ]
+        "$(location " + resolved_script + ")",
+        "--output=$@",
+    ] + args + ["$(SRCS)"]
     perfetto_genrule(
         name = name + "_gen",
         cmd = " ".join(cmd),
-        tools = [
-            ":gen_cc_proto_descriptor_py",
-        ],
+        tools = [resolved_script],
         srcs = deps,
         outs = outs,
     )
@@ -353,38 +377,25 @@ def perfetto_cc_proto_descriptor(name, deps, outs, **kwargs):
         **kwargs
     )
 
-def perfetto_cc_amalgamated_sql(name, deps, outs, namespace, **kwargs):
-    if PERFETTO_CONFIG.root[:2] != "//":
-        fail("Expected PERFETTO_CONFIG.root to start with //")
-
-    genrule_tool = kwargs.pop("genrule_tool", ":gen_amalgamated_sql_py")
+def perfetto_protozero_descriptor_diff(name, minuend, subtrahend, outs, **kwargs):
     cmd = [
-        "$(location " + genrule_tool + ")",
-        "--namespace",
-        namespace,
-        "--cpp-out=$@",
-        "$(SRCS)",
+        "$(location src_protozero_descriptor_diff_protozero_descriptor_diff)",
+        "--minuend=$(location " + minuend + ")",
+        "--subtrahend=$(location " + subtrahend + ")",
+        "--out",
+        "$@",
     ]
-
-    root_dir = kwargs.pop("root_dir", None)
-    if root_dir:
-        cmd += [
-            "--root-dir",
-            root_dir,
-        ]
-
     perfetto_genrule(
-        name = name + "_gen",
+        name = name,
         cmd = " ".join(cmd),
         tools = [
-            genrule_tool,
+            ":src_protozero_descriptor_diff_protozero_descriptor_diff",
         ],
-        srcs = deps,
+        srcs = [
+          minuend,
+          subtrahend,
+        ],
         outs = outs,
-    )
-    perfetto_cc_library(
-        name = name,
-        hdrs = [":" + name + "_gen"],
         **kwargs
     )
 
@@ -447,6 +458,19 @@ def perfetto_cc_tp_tables(name, srcs, outs, deps = [], **kwargs):
         srcs = [":" + name + "_gen"],
         **kwargs
     )
+
+# +----------------------------------------------------------------------------+
+# | AI agent skills                                                            |
+# +----------------------------------------------------------------------------+
+
+# Noop by default: the standalone Bazel build has no agent_skill rule. In
+# google internal builds PERFETTO_CONFIG.rule_overrides.agent_skill points at
+# the real implementation so each ai/skills/*/BUILD declares a skill target.
+def perfetto_agent_skill(**kwargs):
+    _rule_override("agent_skill", **kwargs)
+
+def perfetto_validate_skill_test(**kwargs):
+    _rule_override("validate_skill_test", **kwargs)
 
 # +----------------------------------------------------------------------------+
 # | Misc utility functions                                                     |

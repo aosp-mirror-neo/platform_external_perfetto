@@ -13,20 +13,18 @@
 // limitations under the License.
 
 import m from 'mithril';
-import {PerfettoPlugin} from '../../public/plugin';
-import {Trace} from '../../public/trace';
+import type {PerfettoPlugin} from '../../public/plugin';
+import type {Trace} from '../../public/trace';
+import {QueryTab} from './query_log';
+import './styles.scss';
 
-function formatMillis(millis: number) {
-  return millis.toFixed(1);
-}
-
-export default class implements PerfettoPlugin {
+export default class QueryLogPlugin implements PerfettoPlugin {
   static readonly id = 'dev.perfetto.QueryLog';
   async onTraceLoad(trace: Trace): Promise<void> {
-    const tabUri = `${trace.pluginId}#QueryLogTab`;
+    const tabUri = `${QueryLogPlugin.id}#QueryLogTab`;
 
     trace.commands.registerCommand({
-      id: `${trace.pluginId}#ShowQueryLogTab`,
+      id: `dev.perfetto.ShowQueryLogTab`,
       name: 'Show query log tab',
       callback: () => {
         trace.tabs.showTab(tabUri);
@@ -38,44 +36,10 @@ export default class implements PerfettoPlugin {
       uri: tabUri,
       content: {
         getTitle() {
-          return 'Query log';
+          return 'Query Log';
         },
         render() {
-          // Show the logs in reverse order
-          const queryLog = Array.from(trace.engine.queryLog).reverse();
-          return m(
-            'table.pf-query-log-table',
-            m(
-              'tr',
-              m('th', 'Query'),
-              m('th', 'Tag'),
-              m('th', 'Status'),
-              m('th', 'Start time (ms)'),
-              m('th', 'Duration (ms)'),
-            ),
-            queryLog.map((ql) =>
-              m(
-                'tr',
-                m('td', ql.query),
-                m('td', ql.tag),
-                m(
-                  'td',
-                  ql.success === undefined
-                    ? 'Running...'
-                    : ql.success
-                      ? 'Completed'
-                      : 'Failed',
-                ),
-                m('td', formatMillis(ql.startTime)),
-                m(
-                  'td',
-                  ql.endTime === undefined
-                    ? '...'
-                    : formatMillis(ql.endTime - ql.startTime),
-                ),
-              ),
-            ),
-          );
+          return m(QueryTab, {trace});
         },
       },
     });

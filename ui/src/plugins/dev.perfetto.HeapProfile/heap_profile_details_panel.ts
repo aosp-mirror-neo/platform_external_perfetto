@@ -14,62 +14,36 @@
 
 import m from 'mithril';
 
-import {assertExists, assertFalse} from '../../base/logging';
-import {createPerfettoTable} from '../../trace_processor/sql_utils';
 import {extensions} from '../../components/extensions';
-import {time} from '../../base/time';
-import {uuidv4Sql} from '../../base/uuid';
+import type {time} from '../../base/time';
 import {
-  QueryFlamegraph,
-  QueryFlamegraphMetric,
+  type QueryFlamegraphMetric,
   metricsFromTableOrSubquery,
 } from '../../components/query_flamegraph';
+import {FlamegraphPanel} from '../../components/flamegraph_panel';
+import {FlamegraphProfile} from '../../components/flamegraph_profile';
 import {convertTraceToPprofAndDownload} from '../../frontend/trace_converter';
 import {Timestamp} from '../../components/widgets/timestamp';
-import {
+import type {
   TrackEventDetailsPanel,
   TrackEventDetailsPanelSerializeArgs,
 } from '../../public/details_panel';
-import {Trace} from '../../public/trace';
+import type {Trace} from '../../public/trace';
 import {NUM} from '../../trace_processor/query_result';
 import {Button, ButtonVariant} from '../../widgets/button';
 import {Intent} from '../../widgets/common';
 import {DetailsShell} from '../../widgets/details_shell';
-import {Icon} from '../../widgets/icon';
 import {Modal, showModal} from '../../widgets/modal';
 import {
   Flamegraph,
+  type FlamegraphState,
   FLAMEGRAPH_STATE_SCHEMA,
-  FlamegraphState,
-  FlamegraphOptionalAction,
+  type FlamegraphOptionalAction,
 } from '../../widgets/flamegraph';
-import {SqlTableDescription} from '../../components/widgets/sql/table/table_description';
-import {StandardColumn} from '../../components/widgets/sql/table/columns';
+import type {SqlTableDefinition} from '../../components/widgets/sql/table/table_description';
+import {PerfettoSqlTypes} from '../../trace_processor/perfetto_sql_type';
 import {Stack} from '../../widgets/stack';
-import {Tooltip} from '../../widgets/tooltip';
-
-export enum ProfileType {
-  HEAP_PROFILE = 'heap_profile',
-  MIXED_HEAP_PROFILE = 'heap_profile:com.android.art,libc.malloc',
-  NATIVE_HEAP_PROFILE = 'heap_profile:libc.malloc',
-  JAVA_HEAP_SAMPLES = 'heap_profile:com.android.art',
-  JAVA_HEAP_GRAPH = 'graph',
-  PERF_SAMPLE = 'perf',
-  INSTRUMENTS_SAMPLE = 'instruments',
-}
-
-export function profileType(s: string): ProfileType {
-  if (s === 'heap_profile:libc.malloc,com.android.art') {
-    s = 'heap_profile:com.android.art,libc.malloc';
-  }
-  if (Object.values(ProfileType).includes(s as ProfileType)) {
-    return s as ProfileType;
-  }
-  if (s.startsWith('heap_profile')) {
-    return ProfileType.HEAP_PROFILE;
-  }
-  throw new Error('Unknown type ${s}');
-}
+import {type ProfileDescriptor, ProfileType} from './common';
 
 interface Props {
   ts: time;
@@ -79,56 +53,81 @@ interface Props {
 export class HeapProfileFlamegraphDetailsPanel
   implements TrackEventDetailsPanel
 {
-  private readonly flamegraph: QueryFlamegraph;
   private readonly props: Props;
   private flamegraphModalDismissed = false;
 
-  readonly serialization: TrackEventDetailsPanelSerializeArgs<FlamegraphState>;
+  // TODO(lalitm): we should be able remove this around the 26Q2 timeframe
+  // We moved serialization from being attached to selections to instead being
+  // attached to the plugin that loaded the panel.
+  readonly serialization: TrackEventDetailsPanelSerializeArgs<
+    FlamegraphState | undefined
+  > = {
+    schema: FLAMEGRAPH_STATE_SCHEMA.optional(),
+    state: undefined,
+  };
+
+  readonly metrics: ReadonlyArray<QueryFlamegraphMetric>;
 
   constructor(
-    private trace: Trace,
-    private heapGraphIncomplete: boolean,
-    private upid: number,
-    profileType: ProfileType,
-    ts: time,
+    private readonly trace: Trace,
+    private readonly heapGraphIncomplete: boolean,
+    private readonly upid: number,
+    private readonly profileDescriptor: ProfileDescriptor,
+    private readonly ts: time,
+    private readonly tsEnd: time,
+    private state: FlamegraphState | undefined,
+    private readonly onStateChange: (state: FlamegraphState) => void,
+    onNodeSelected?: (args: {
+      pathHashes: string;
+      isDominator: boolean;
+      upid: number;
+      ts: time;
+    }) => void,
   ) {
-    const metrics = flamegraphMetrics(trace, profileType, ts, upid);
-    this.serialization = {
-      schema: FLAMEGRAPH_STATE_SCHEMA,
-      state: Flamegraph.createDefaultState(metrics),
-    };
-    this.flamegraph = new QueryFlamegraph(trace, metrics, this.serialization);
-    this.props = {ts, type: profileType};
+    this.props = {ts, type: profileDescriptor.type};
+    this.metrics = flamegraphMetrics(
+      this.trace,
+      this.profileDescriptor,
+      this.ts,
+      this.tsEnd,
+      this.upid,
+      onNodeSelected
+        ? (pathHashes, isDominator) =>
+            onNodeSelected({pathHashes, isDominator, upid, ts})
+        : undefined,
+    );
+    if (this.state === undefined) {
+      this.state = Flamegraph.createDefaultState(this.metrics);
+      onStateChange(this.state);
+    }
+  }
+
+  async load() {
+    // If the state in the serialization is not undefined, we should read from
+    // it.
+    // TODO(lalitm): remove this in 26Q2 - see comment on `serialization`.
+    if (this.serialization.state !== undefined) {
+      this.state = Flamegraph.updateState(
+        this.serialization.state,
+        this.metrics,
+      );
+      this.onStateChange(this.state);
+      this.serialization.state = undefined;
+    }
   }
 
   render() {
     const {type, ts} = this.props;
     return m(
-      '.pf-flamegraph-profile',
+      FlamegraphProfile,
       this.maybeShowModal(this.trace, type, this.heapGraphIncomplete),
       m(
         DetailsShell,
         {
-          fillParent: true,
-          title: m(
-            'span',
-            getFlamegraphTitle(type),
-            type === ProfileType.MIXED_HEAP_PROFILE && [
-              ' ', // Some space between title and icon
-              m(
-                Tooltip,
-                {
-                  trigger: m(Icon, {icon: 'warning', intent: Intent.Warning}),
-                },
-                m(
-                  '',
-                  'This is a mixed java/native heap profile, free()s are not visualized. To visualize free()s, remove "all_heaps: true" from the config.',
-                ),
-              ),
-            ],
-          ),
+          fillHeight: true,
+          title: m('span', this.profileDescriptor.label),
           buttons: m(Stack, {orientation: 'horizontal', spacing: 'large'}, [
-            m('span', `Snapshot time: `, m(Timestamp, {ts})),
+            m('span', `Snapshot time: `, m(Timestamp, {trace: this.trace, ts})),
             (type === ProfileType.NATIVE_HEAP_PROFILE ||
               type === ProfileType.JAVA_HEAP_SAMPLES) &&
               m(Button, {
@@ -141,7 +140,15 @@ export class HeapProfileFlamegraphDetailsPanel
               }),
           ]),
         },
-        assertExists(this.flamegraph).render(),
+        m(FlamegraphPanel, {
+          trace: this.trace,
+          metrics: this.metrics,
+          state: this.state,
+          onStateChange: (state) => {
+            this.state = state;
+            this.onStateChange(state);
+          },
+        }),
       ),
     );
   }
@@ -183,83 +190,90 @@ export class HeapProfileFlamegraphDetailsPanel
 
 function flamegraphMetrics(
   trace: Trace,
-  type: ProfileType,
+  descriptor: ProfileDescriptor,
   ts: time,
+  tsEnd: time,
   upid: number,
+  onNodeSelected?: (pathHashes: string, isDominator: boolean) => void,
 ): ReadonlyArray<QueryFlamegraphMetric> {
-  switch (type) {
+  switch (descriptor.type) {
     case ProfileType.NATIVE_HEAP_PROFILE:
-      return flamegraphMetricsForHeapProfile(ts, upid, [
-        {
-          name: 'Unreleased Malloc Size',
-          unit: 'B',
-          columnName: 'self_size',
-        },
-        {
-          name: 'Unreleased Malloc Count',
-          unit: '',
-          columnName: 'self_count',
-        },
-        {
-          name: 'Total Malloc Size',
-          unit: 'B',
-          columnName: 'self_alloc_size',
-        },
-        {
-          name: 'Total Malloc Count',
-          unit: '',
-          columnName: 'self_alloc_count',
-        },
-      ]);
-    case ProfileType.HEAP_PROFILE:
-      return flamegraphMetricsForHeapProfile(ts, upid, [
-        {
-          name: 'Unreleased Size',
-          unit: 'B',
-          columnName: 'self_size',
-        },
-        {
-          name: 'Unreleased Count',
-          unit: '',
-          columnName: 'self_count',
-        },
-        {
-          name: 'Total Size',
-          unit: 'B',
-          columnName: 'self_alloc_size',
-        },
-        {
-          name: 'Total Count',
-          unit: '',
-          columnName: 'self_alloc_count',
-        },
-      ]);
+      return flamegraphMetricsForHeapProfile(
+        ts,
+        tsEnd,
+        upid,
+        descriptor.heapName!,
+        [
+          {
+            name: 'Unreleased Malloc Size',
+            unit: 'B',
+            columnName: 'self_size',
+          },
+          {
+            name: 'Unreleased Malloc Count',
+            unit: '',
+            columnName: 'self_count',
+          },
+          {
+            name: 'Total Malloc Size',
+            unit: 'B',
+            columnName: 'self_alloc_size',
+          },
+          {
+            name: 'Total Malloc Count',
+            unit: '',
+            columnName: 'self_alloc_count',
+          },
+        ],
+      );
+    case ProfileType.GENERIC_HEAP_PROFILE:
+      return flamegraphMetricsForHeapProfile(
+        ts,
+        tsEnd,
+        upid,
+        descriptor.heapName!,
+        [
+          {
+            name: 'Unreleased Size',
+            unit: 'B',
+            columnName: 'self_size',
+          },
+          {
+            name: 'Unreleased Count',
+            unit: '',
+            columnName: 'self_count',
+          },
+          {
+            name: 'Total Size',
+            unit: 'B',
+            columnName: 'self_alloc_size',
+          },
+          {
+            name: 'Total Count',
+            unit: '',
+            columnName: 'self_alloc_count',
+          },
+        ],
+      );
     case ProfileType.JAVA_HEAP_SAMPLES:
-      return flamegraphMetricsForHeapProfile(ts, upid, [
-        {
-          name: 'Total Allocation Size',
-          unit: 'B',
-          columnName: 'self_size',
-        },
-        {
-          name: 'Total Allocation Count',
-          unit: '',
-          columnName: 'self_count',
-        },
-      ]);
-    case ProfileType.MIXED_HEAP_PROFILE:
-      return flamegraphMetricsForHeapProfile(ts, upid, [
-        {
-          name: 'Allocation Size (malloc + java)',
-          unit: 'B',
-          columnName: 'self_size',
-        },
-        {
-          name: 'Allocation Count (malloc + java)',
-          unit: '',
-          columnName: 'self_count',
-        },
-      ]);
+      return flamegraphMetricsForHeapProfile(
+        ts,
+        tsEnd,
+        upid,
+        descriptor.heapName!,
+        [
+          {
+            name: 'Total Allocation Size',
+            unit: 'B',
+            columnName: 'self_size',
+          },
+          {
+            name: 'Total Allocation Count',
+            unit: '',
+            columnName: 'self_count',
+          },
+        ],
+      );
     case ProfileType.JAVA_HEAP_GRAPH:
       return [
         {
@@ -294,10 +308,14 @@ function flamegraphMetrics(
               name: 'path_hash_stable',
               displayName: 'Path Hash',
               mergeAggregation: 'CONCAT_WITH_COMMA',
-              isVisible: false,
+              isVisible: (_) => false,
             },
           ],
-          optionalNodeActions: getHeapGraphNodeOptionalActions(trace, false),
+          optionalNodeActions: getHeapGraphNodeOptionalActions(
+            trace,
+            false,
+            onNodeSelected,
+          ),
           optionalRootActions: getHeapGraphRootOptionalActions(trace, false),
         },
         {
@@ -327,10 +345,14 @@ function flamegraphMetrics(
               name: 'path_hash_stable',
               displayName: 'Path Hash',
               mergeAggregation: 'CONCAT_WITH_COMMA',
-              isVisible: false,
+              isVisible: (_) => false,
             },
           ],
-          optionalNodeActions: getHeapGraphNodeOptionalActions(trace, false),
+          optionalNodeActions: getHeapGraphNodeOptionalActions(
+            trace,
+            false,
+            onNodeSelected,
+          ),
           optionalRootActions: getHeapGraphRootOptionalActions(trace, false),
         },
         {
@@ -365,10 +387,14 @@ function flamegraphMetrics(
               name: 'path_hash_stable',
               displayName: 'Path Hash',
               mergeAggregation: 'CONCAT_WITH_COMMA',
-              isVisible: false,
+              isVisible: (_) => false,
             },
           ],
-          optionalNodeActions: getHeapGraphNodeOptionalActions(trace, true),
+          optionalNodeActions: getHeapGraphNodeOptionalActions(
+            trace,
+            true,
+            onNodeSelected,
+          ),
           optionalRootActions: getHeapGraphRootOptionalActions(trace, true),
         },
         {
@@ -398,35 +424,61 @@ function flamegraphMetrics(
               name: 'path_hash_stable',
               displayName: 'Path Hash',
               mergeAggregation: 'CONCAT_WITH_COMMA',
-              isVisible: false,
+              isVisible: (_) => false,
             },
           ],
-          optionalNodeActions: getHeapGraphNodeOptionalActions(trace, true),
+          optionalNodeActions: getHeapGraphNodeOptionalActions(
+            trace,
+            true,
+            onNodeSelected,
+          ),
           optionalRootActions: getHeapGraphRootOptionalActions(trace, true),
         },
       ];
-    case ProfileType.PERF_SAMPLE:
-      throw new Error('Perf sample not supported');
-    case ProfileType.INSTRUMENTS_SAMPLE:
-      throw new Error('Instruments sample not supported');
   }
 }
 
 function flamegraphMetricsForHeapProfile(
   ts: time,
+  tsEnd: bigint,
   upid: number,
+  heapName: string,
   metrics: {name: string; unit: string; columnName: string}[],
 ) {
-  return metricsFromTableOrSubquery(
-    `
+  return metricsFromTableOrSubquery({
+    tableOrSubquery: `
       (
+        -- Any selection overlap with an allocation slice includes the
+        -- slice in the result. Practically this means that we might need to
+        -- extend the right-side boundary.
+        with alloc_bound as (
+          select ts
+          from heap_profile_allocation
+          where ts >= ${tsEnd}
+            and upid = ${upid} and heap_name = '${heapName}'
+          order by ts asc
+          limit 1
+        ),
+        -- The native heap profiler data model is delta-encoded.
+        -- Unreleased allocations will be recorded across continuous dumps
+        -- and trace processor is responsible for deduplicating them.
+        -- If an allocation at ts1 is released in ts2, this will
+        -- be represented as an unmatched memory released in ts2 (negative size).
+        -- For the purposes of looking at ts2+ slices, we need to ignore
+        -- the negative sized data points.
+        alloc_class as (
+          select callsite_id, if(sum(count) > 0, 1, 0) as positive_alloc
+          from heap_profile_allocation
+          where ts >= ${ts} and ts <= ifnull((SELECT ts FROM alloc_bound), ${tsEnd})
+            and upid = ${upid} and heap_name = '${heapName}'
+          group by callsite_id
+        )
         select
           id,
           parent_id as parentId,
           name,
           mapping_name,
-          source_file,
-          cast(line_number AS text) as line_number,
+          source_file || ':' || line_number as source_location,
           self_size,
           self_count,
           self_alloc_size,
@@ -434,52 +486,30 @@ function flamegraphMetricsForHeapProfile(
         from _android_heap_profile_callstacks_for_allocations!((
           select
             callsite_id,
-            size,
-            count,
+            iif(positive_alloc, size, 0) as size,
+            iif(positive_alloc, count, 0) as count,
             max(size, 0) as alloc_size,
             max(count, 0) as alloc_count
           from heap_profile_allocation a
-          where a.ts <= ${ts} and a.upid = ${upid}
+          join alloc_class using (callsite_id)
+          where a.ts >= ${ts} and a.ts <= ifnull((SELECT ts FROM alloc_bound), ${tsEnd})
+            and a.upid = ${upid} and a.heap_name = '${heapName}'
         ))
       )
     `,
-    metrics,
-    'include perfetto module android.memory.heap_profile.callstacks',
-    [{name: 'mapping_name', displayName: 'Mapping'}],
-    [
+    tableMetrics: metrics,
+    dependencySql:
+      'include perfetto module android.memory.heap_profile.callstacks',
+    unaggregatableProperties: [{name: 'mapping_name', displayName: 'Mapping'}],
+    aggregatableProperties: [
       {
-        name: 'source_file',
-        displayName: 'Source File',
-        mergeAggregation: 'ONE_OR_NULL',
-      },
-      {
-        name: 'line_number',
-        displayName: 'Line Number',
-        mergeAggregation: 'ONE_OR_NULL',
+        name: 'source_location',
+        displayName: 'Source Location',
+        mergeAggregation: 'ONE_OR_SUMMARY',
       },
     ],
-  );
-}
-
-function getFlamegraphTitle(type: ProfileType) {
-  switch (type) {
-    case ProfileType.HEAP_PROFILE:
-      return 'Heap profile';
-    case ProfileType.JAVA_HEAP_GRAPH:
-      return 'Java heap graph';
-    case ProfileType.JAVA_HEAP_SAMPLES:
-      return 'Java heap samples';
-    case ProfileType.MIXED_HEAP_PROFILE:
-      return 'Mixed heap profile';
-    case ProfileType.NATIVE_HEAP_PROFILE:
-      return 'Native heap profile';
-    case ProfileType.PERF_SAMPLE:
-      assertFalse(false, 'Perf sample not supported');
-      return 'Impossible';
-    case ProfileType.INSTRUMENTS_SAMPLE:
-      assertFalse(false, 'Instruments sample not supported');
-      return 'Impossible';
-  }
+    nameColumnLabel: 'Symbol',
+  });
 }
 
 async function downloadPprof(trace: Trace, upid: number, ts: time) {
@@ -497,107 +527,17 @@ async function downloadPprof(trace: Trace, upid: number, ts: time) {
   convertTraceToPprofAndDownload(blob, pid.firstRow({pid: NUM}).pid, ts);
 }
 
-function getHeapGraphObjectReferencesView(
-  isDominator: boolean,
-): SqlTableDescription {
-  return {
-    name: `_heap_graph${tableModifier(isDominator)}object_references`,
-    columns: [
-      new StandardColumn('path_hash'),
-      new StandardColumn('outgoing_reference_count'),
-      new StandardColumn('class_name'),
-      new StandardColumn('self_size'),
-      new StandardColumn('native_size'),
-      new StandardColumn('heap_type'),
-      new StandardColumn('root_type'),
-      new StandardColumn('reachable'),
-    ],
-  };
-}
-
-function getHeapGraphIncomingReferencesView(
-  isDominator: boolean,
-): SqlTableDescription {
-  return {
-    name: `_heap_graph${tableModifier(isDominator)}incoming_references`,
-    columns: [
-      new StandardColumn('path_hash'),
-      new StandardColumn('class_name'),
-      new StandardColumn('field_name'),
-      new StandardColumn('field_type_name'),
-      new StandardColumn('self_size'),
-      new StandardColumn('native_size'),
-      new StandardColumn('heap_type'),
-      new StandardColumn('root_type'),
-      new StandardColumn('reachable'),
-    ],
-  };
-}
-
-function getHeapGraphOutgoingReferencesView(
-  isDominator: boolean,
-): SqlTableDescription {
-  return {
-    name: `_heap_graph${tableModifier(isDominator)}outgoing_references`,
-    columns: [
-      new StandardColumn('path_hash'),
-      new StandardColumn('class_name'),
-      new StandardColumn('field_name'),
-      new StandardColumn('field_type_name'),
-      new StandardColumn('self_size'),
-      new StandardColumn('native_size'),
-      new StandardColumn('heap_type'),
-      new StandardColumn('root_type'),
-      new StandardColumn('reachable'),
-    ],
-  };
-}
-
-function getHeapGraphRetainingObjectCountsView(
-  isDominator: boolean,
-): SqlTableDescription {
-  return {
-    name: `_heap_graph${tableModifier(isDominator)}retaining_object_counts`,
-    columns: [
-      new StandardColumn('class_name'),
-      new StandardColumn('count'),
-      new StandardColumn('total_size'),
-      new StandardColumn('total_native_size'),
-      new StandardColumn('heap_type'),
-      new StandardColumn('root_type'),
-      new StandardColumn('reachable'),
-    ],
-  };
-}
-
-function getHeapGraphRetainedObjectCountsView(
-  isDominator: boolean,
-): SqlTableDescription {
-  return {
-    name: `_heap_graph${tableModifier(isDominator)}retained_object_counts`,
-    columns: [
-      new StandardColumn('class_name'),
-      new StandardColumn('count'),
-      new StandardColumn('total_size'),
-      new StandardColumn('total_native_size'),
-      new StandardColumn('heap_type'),
-      new StandardColumn('root_type'),
-      new StandardColumn('reachable'),
-    ],
-  };
-}
-
 function getHeapGraphDuplicateObjectsView(
   isDominator: boolean,
-): SqlTableDescription {
+): SqlTableDefinition {
   return {
     name: `_heap_graph${tableModifier(isDominator)}duplicate_objects`,
     columns: [
-      new StandardColumn('class_name'),
-      new StandardColumn('path_count'),
-      new StandardColumn('object_count'),
-      new StandardColumn('total_size'),
-      new StandardColumn('total_native_size'),
+      {column: 'class_name', type: PerfettoSqlTypes.STRING},
+      {column: 'path_count', type: PerfettoSqlTypes.INT},
+      {column: 'object_count', type: PerfettoSqlTypes.INT},
+      {column: 'total_size', type: PerfettoSqlTypes.INT},
+      {column: 'total_native_size', type: PerfettoSqlTypes.INT},
     ],
   };
 }
@@ -605,153 +545,25 @@ function getHeapGraphDuplicateObjectsView(
 function getHeapGraphNodeOptionalActions(
   trace: Trace,
   isDominator: boolean,
+  onNodeSelected?: (pathHashes: string, isDominator: boolean) => void,
 ): ReadonlyArray<FlamegraphOptionalAction> {
+  if (!trace.plugins.isPluginEnabled('com.android.HeapDumpExplorer')) {
+    return [];
+  }
   return [
     {
-      name: 'Objects',
-      execute: async (kv: ReadonlyMap<string, string>) => {
-        const value = kv.get('path_hash_stable');
-        if (value !== undefined) {
-          const uuid = uuidv4Sql();
-          const pathHashTableName = `_heap_graph_filtered_path_hashes_${uuid}`;
-          await createPerfettoTable({
-            engine: trace.engine,
-            name: pathHashTableName,
-            as: pathHashesToTableStatement(value),
-          });
+      name: 'Open in Heapdump Explorer',
+      execute: async ({properties, node}) => {
+        const pathHashes = properties.get('path_hash_stable');
+        if (pathHashes === undefined) return;
 
-          const tableName = `_heap_graph${tableModifier(isDominator)}object_references`;
-          const macroArgs = `_heap_graph${tableModifier(isDominator)}path_hashes, ${pathHashTableName}`;
-          const macroExpr = `_heap_graph_object_references_agg!(${macroArgs})`;
-          const statement = `CREATE OR REPLACE PERFETTO TABLE ${tableName} AS SELECT * FROM ${macroExpr};`;
+        onNodeSelected?.(pathHashes, isDominator);
 
-          // Create view to be returned
-          await trace.engine.query(statement);
-          extensions.addLegacySqlTableTab(trace, {
-            table: getHeapGraphObjectReferencesView(isDominator),
-          });
-        }
+        const name = node?.name;
+        const nameSuffix =
+          name !== undefined ? `_${encodeURIComponent(name)}` : '';
+        trace.navigate(`#!/heapdump/flamegraph_objects${nameSuffix}`);
       },
-    },
-
-    // Group for Direct References
-    {
-      name: 'Direct References',
-      // No execute function for parent menu items
-      subActions: [
-        {
-          name: 'Incoming references',
-          execute: async (kv: ReadonlyMap<string, string>) => {
-            const value = kv.get('path_hash_stable');
-            if (value !== undefined) {
-              const uuid = uuidv4Sql();
-              const pathHashTableName = `_heap_graph_filtered_path_hashes_${uuid}`;
-              await createPerfettoTable({
-                engine: trace.engine,
-                name: pathHashTableName,
-                as: pathHashesToTableStatement(value),
-              });
-
-              const tableName = `_heap_graph${tableModifier(isDominator)}incoming_references`;
-              const macroArgs = `_heap_graph${tableModifier(isDominator)}path_hashes, ${pathHashTableName}`;
-              const macroExpr = `_heap_graph_incoming_references_agg!(${macroArgs})`;
-              const statement = `CREATE OR REPLACE PERFETTO TABLE ${tableName} AS SELECT * FROM ${macroExpr};`;
-
-              // Create view to be returned
-              await trace.engine.query(statement);
-              extensions.addLegacySqlTableTab(trace, {
-                table: getHeapGraphIncomingReferencesView(isDominator),
-              });
-            }
-          },
-        },
-        {
-          name: 'Outgoing references',
-          execute: async (kv: ReadonlyMap<string, string>) => {
-            const value = kv.get('path_hash_stable');
-            if (value !== undefined) {
-              const uuid = uuidv4Sql();
-              const pathHashTableName = `_heap_graph_filtered_path_hashes_${uuid}`;
-              await createPerfettoTable({
-                engine: trace.engine,
-                name: pathHashTableName,
-                as: pathHashesToTableStatement(value),
-              });
-
-              const tableName = `_heap_graph${tableModifier(isDominator)}outgoing_references`;
-              const macroArgs = `_heap_graph${tableModifier(isDominator)}path_hashes, ${pathHashTableName}`;
-              const macroExpr = `_heap_graph_outgoing_references_agg!(${macroArgs})`;
-              const statement = `CREATE OR REPLACE PERFETTO TABLE ${tableName} AS SELECT * FROM ${macroExpr};`;
-
-              // Create view to be returned
-              await trace.engine.query(statement);
-              extensions.addLegacySqlTableTab(trace, {
-                table: getHeapGraphOutgoingReferencesView(isDominator),
-              });
-            }
-          },
-        },
-      ],
-    },
-
-    // Group for Indirect References
-    {
-      name: 'Indirect References',
-      // No execute function for parent menu items
-      subActions: [
-        {
-          name: 'Retained objects',
-          execute: async (kv: ReadonlyMap<string, string>) => {
-            const value = kv.get('path_hash_stable');
-            if (value !== undefined) {
-              const uuid = uuidv4Sql();
-              const pathHashTableName = `_heap_graph_filtered_path_hashes_${uuid}`;
-              await createPerfettoTable({
-                engine: trace.engine,
-                name: pathHashTableName,
-                as: pathHashesToTableStatement(value),
-              });
-
-              const tableName = `_heap_graph${tableModifier(isDominator)}retained_object_counts`;
-              const macroArgs = `_heap_graph${tableModifier(isDominator)}path_hashes, ${pathHashTableName}`;
-              const macroExpr = `_heap_graph_retained_object_count_agg!(${macroArgs})`;
-              const statement = `CREATE OR REPLACE PERFETTO TABLE ${tableName} AS SELECT * FROM ${macroExpr};`;
-
-              // Create view to be returned
-              await trace.engine.query(statement);
-              extensions.addLegacySqlTableTab(trace, {
-                table: getHeapGraphRetainedObjectCountsView(isDominator),
-              });
-            }
-          },
-        },
-        {
-          name: 'Retaining objects',
-          execute: async (kv: ReadonlyMap<string, string>) => {
-            const value = kv.get('path_hash_stable');
-            if (value !== undefined) {
-              const uuid = uuidv4Sql();
-              const pathHashTableName = `_heap_graph_filtered_path_hashes_${uuid}`;
-              await createPerfettoTable({
-                engine: trace.engine,
-                name: pathHashTableName,
-                as: pathHashesToTableStatement(value),
-              });
-
-              const tableName = `_heap_graph${tableModifier(isDominator)}retaining_object_counts`;
-              const macroArgs = `_heap_graph${tableModifier(isDominator)}path_hashes, ${pathHashTableName}`;
-              const macroExpr = `_heap_graph_retaining_object_count_agg!(${macroArgs})`;
-              const statement = `CREATE OR REPLACE PERFETTO TABLE ${tableName} AS SELECT * FROM ${macroExpr};`;
-
-              // Create view to be returned
-              await trace.engine.query(statement);
-              extensions.addLegacySqlTableTab(trace, {
-                table: getHeapGraphRetainingObjectCountsView(isDominator),
-              });
-            }
-          },
-        },
-      ],
     },
   ];
 }
@@ -763,7 +575,7 @@ function getHeapGraphRootOptionalActions(
   return [
     {
       name: 'Reference paths by class',
-      execute: async (_kv: ReadonlyMap<string, string>) => {
+      execute: async () => {
         const viewName = `_heap_graph${tableModifier(isDominator)}duplicate_objects`;
         const macroArgs = `_heap_graph${tableModifier(isDominator)}path_hashes`;
         const macroExpr = `_heap_graph_duplicate_objects_agg!(${macroArgs})`;
@@ -781,16 +593,4 @@ function getHeapGraphRootOptionalActions(
 
 function tableModifier(isDominator: boolean): string {
   return isDominator ? '_dominator_' : '_';
-}
-
-function pathHashesToTableStatement(commaSeparatedValues: string): string {
-  // Split the string by commas and trim whitespace
-  const individualValues = commaSeparatedValues.split(',').map((v) => v.trim());
-
-  // Wrap each value with parentheses
-  const wrappedValues = individualValues.map((value) => `(${value})`);
-
-  // Join with commas and create the complete WITH clause
-  const valuesClause = `values${wrappedValues.join(', ')}`;
-  return `WITH temp_table(path_hash) AS (${valuesClause}) SELECT * FROM temp_table`;
 }

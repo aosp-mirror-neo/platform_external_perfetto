@@ -221,7 +221,7 @@ While it is running, take a photo if you are following along.
 
 Pull the file using `adb pull /data/misc/perfetto-traces/trace ~/mem-trace` and
 upload to the [Perfetto UI](https://ui.perfetto.dev). This will show overall
-stats about system [ION](#ion) usage, and per-process stats to expand. Scroll
+stats about system ION usage, and per-process stats to expand. Scroll
 down (or Ctrl-F for) to `com.google.android.GoogleCamera` and expand. This will
 show a timeline for various memory stats for camera.
 
@@ -329,20 +329,21 @@ allocations done before will not be shown.
 
 ### {#capture-profile-native} Capturing the profile
 
-Use the `tools/heap_profile` script to profile a process. If you are having
-trouble make sure you are using the
+Use the `tools/heap_profile` script with the `android` subcommand to profile
+a process on a connected Android device. If you are having trouble make sure
+you are using the
 [latest version](https://raw.githubusercontent.com/google/perfetto/main/tools/heap_profile).
-See all the arguments using `tools/heap_profile -h`, or use the defaults and
-just profile a process (e.g. `system_server`):
+See all the arguments using `tools/heap_profile android -h`, or use the
+defaults and just profile a process (e.g. `system_server`):
 
 ```bash
-$ tools/heap_profile -n system_server
+$ tools/heap_profile android -n system_server
 
 Profiling active. Press Ctrl+C to terminate.
 You may disconnect your device.
 
 Wrote profiles to /tmp/profile-1283e247-2170-4f92-8181-683763e17445 (symlink /tmp/heap_profile-latest)
-These can be viewed using pprof. Googlers: head to pprof/ and upload them.
+The raw-trace and heap_dump.* (pprof) files can be visualized with https://ui.perfetto.dev.
 ```
 
 When you see _Profiling active_, play around with the phone a bit. When you are
@@ -382,6 +383,90 @@ where some frame matches "applyStyle".
 From this we have a clear idea where in the code we have to look. From the code
 we can see how that memory is being used and if we actually need all of it.
 
+## Profiling raw mmap calls
+
+Most native memory allocations happen via `malloc`, which `heapprofd` (the Native
+Heap Profiler above) sees. However, some components (e.g. ART, graphics drivers,
+custom allocators) may request memory directly from the kernel using
+`mmap`. These allocations are invisible to `heapprofd`.
+
+To debug these, we can leverage the fact that `mmap` calls are relatively rare
+(compared to `malloc`). Unlike CPU profiling where we _sample_ frequently to
+minimize overhead, for `mmap` we can record **every single event** without
+significant performance impact.
+
+We can achieve this using two data sources:
+
+1.  `linux.ftrace` with `syscall_events`: This gives us the timestamp,
+    arguments (size, flags), and return value of every mmap call.
+    **Requires Android 14 (U) or newer.**
+2.  `linux.perf`: We can configure the perf sampler to trigger on the `mmap` syscall.
+    Crucially, we set `period: 1` to capture a callstack for *every* occurrence.
+    **Supported on Android 12 (S) or newer.**
+
+### Using Perfetto
+
+You can combine both data sources in a single Perfetto config.
+
+**Note:** The syscall ID for `mmap` varies by architecture.
+*   **arm64**: `222` (used in the example below)
+*   **x86_64**: `9`
+
+```protobuf
+buffers: {
+    size_kb: 63488
+    fill_policy: RING_BUFFER
+}
+
+data_sources: {
+  config {
+    name: "linux.ftrace"
+    ftrace_config {
+        # Use syscall names; Perfetto handles the ID mapping.
+        # Requires Android 14+
+        syscall_events: "sys_mmap"
+        syscall_events: "sys_munmap"
+        syscall_events: "sys_madvise"
+
+        # Optional: Capture scheduling to see which thread is calling mmap
+        ftrace_events: "sched/sched_switch"
+    }
+  }
+}
+
+data_sources {
+  config {
+    name: "linux.perf"
+    perf_event_config {
+      timebase {
+        period: 1 # Capture every occurrence, no sampling!
+        tracepoint {
+          name: "raw_syscalls:sys_enter"
+          # FILTER: 222 is mmap on arm64. Use 9 on x86_64.
+          filter: "id == 222" 
+        }
+      }
+      callstack_sampling {
+        # Optional: scope to specific target
+        # scope { target_cmdline: "your.app.package" }
+        kernel_frames: true
+      }
+    }
+  }
+}
+duration_ms: 10000
+```
+
+### Using Simpleperf
+
+You can also use `simpleperf` with the `--tp-filter` flag to achieve the same result
+if you only need callstacks (and not the ftrace arguments timeline).
+
+```bash
+# Record callstacks for every mmap (id == 222 on arm64)
+adb shell 'simpleperf record -e raw_syscalls:sys_enter --tp-filter "id == 222" -a --duration 10 -g'
+```
+
 ## {#java-hprof} Analyzing the Java Heap
 
 **Java Heap Dumps require Android 11.**
@@ -404,6 +489,9 @@ Dumping Java Heap.
 Wrote profile to /tmp/tmpup3QrQprofile
 This can be viewed using https://ui.perfetto.dev.
 ```
+
+We can also collect a snapshot of the object graph when allocations start
+failing with [java.lang.OutOfMemoryError](/docs/case-studies/android-outofmemoryerror.md).
 
 ### Viewing the Data
 

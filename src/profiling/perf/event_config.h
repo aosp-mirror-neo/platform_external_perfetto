@@ -85,6 +85,9 @@ struct PerfCounter {
   uint64_t attr_config = 0;
   uint64_t attr_config1 = 0;  // optional extension
   uint64_t attr_config2 = 0;  // optional extension
+  bool attr_exclude_user = false;
+  bool attr_exclude_kernel = false;
+  bool attr_exclude_hv = false;
 
   Type event_type() const { return type; }
 
@@ -139,6 +142,10 @@ class EventConfig {
   bool sample_callstacks() const { return user_frames() || kernel_frames_; }
   bool user_frames() const { return IsUserFramesEnabled(unwind_mode_); }
   bool kernel_frames() const { return kernel_frames_; }
+  bool kernel_unwinds_user_frames() const {
+    return unwind_mode_ ==
+           protos::gen::PerfEventConfig::UNWIND_KERNEL_FRAME_POINTER;
+  }
   // clang-format on
 
  private:

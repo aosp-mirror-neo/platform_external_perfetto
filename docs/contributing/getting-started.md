@@ -14,9 +14,11 @@ git clone https://github.com/google/perfetto.git
 cd perfetto
 
 # Install dependencies
+# Add --android to pull the Android NDK and emulator
 tools/install-build-deps
 
 # Setup all build configs
+# Add --android to generate Android build configs
 tools/setup_all_configs.py
 ```
 
@@ -40,6 +42,16 @@ tools/ninja -C out/mac_release
 
 # Debug build
 tools/ninja -C out/mac_debug
+```
+
+_For Android (cross-compiled on desktop OS)_
+
+```sh
+# Production build (arm64)
+tools/ninja -C out/android_release_arm64
+
+# Debug build (arm64)
+tools/ninja -C out/android_debug_arm64
 ```
 
 _UI_
@@ -83,7 +95,7 @@ Please note our project follows the [Google C++ style](https://google.github.io/
 
 #### External contributors
 
-Please contribute the same way as you would to any other Github repository.
+Please contribute the same way as you would to any other GitHub repository.
 A good explanation of how to do it can be found [here](https://docs.github.com/en/get-started/exploring-projects-on-github/contributing-to-a-project).
 
 ### Testing
@@ -100,7 +112,7 @@ You might want to contribute to the UI, Trace Processor, SDK or various data imp
 - If you want to add a new functionality to the UI, most likely the next step is the [UI getting started](ui-getting-started).
 - If you want to edit the core functionality of the UI: it's a much bigger change which would require in depth understanding of Perfetto UI. Most requests/bugs now are related to various plugins, not the core.
 - If you want to add a new ftrace event take a look at [common tasks page](common-tasks).
-- If you want to add a new table/view/function to Perfetto SQL standard library you need to first undestand [the Perfetto SQL syntax](/docs/analysis/perfetto-sql-syntax.md), and then read the details of updating the standard library at [common tasks page](common-tasks).
+- If you want to add a new table/view/function to Perfetto SQL standard library you need to first understand [the Perfetto SQL syntax](/docs/analysis/perfetto-sql-syntax.md), and then read the details of updating the standard library at [common tasks page](common-tasks).
 - If you want to add a support of a new file type into Perfetto, you need to add a new `importer` to Trace Processor C++ code.
 
 ## {#community} Communication

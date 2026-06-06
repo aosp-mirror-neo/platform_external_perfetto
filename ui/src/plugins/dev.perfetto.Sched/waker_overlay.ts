@@ -12,21 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import {AsyncLimiter} from '../../base/async_limiter';
 import {canvasSave, drawDoubleHeadedArrow} from '../../base/canvas_utils';
-import {Size2D} from '../../base/geom';
-import {Duration, time} from '../../base/time';
-import {TimeScale} from '../../base/time_scale';
+import type {Size2D} from '../../base/geom';
+import {QuerySlot} from '../../base/query_slot';
+import {Duration, type time} from '../../base/time';
+import type {TimeScale} from '../../base/time_scale';
 import {drawVerticalLineAtTime} from '../../base/vertical_line_helper';
 import {asSchedSqlId} from '../../components/sql_utils/core_types';
 import {
   getSched,
   getSchedWakeupInfo,
-  SchedWakeupInfo,
+  type SchedWakeupInfo,
 } from '../../components/sql_utils/sched';
-import {Selection, TrackEventSelection} from '../../public/selection';
-import {Trace} from '../../public/trace';
-import {Overlay, TrackBounds} from '../../public/track';
+import type {CanvasColors} from '../../public/canvas_colors';
+import type {Selection, TrackEventSelection} from '../../public/selection';
+import type {Trace} from '../../public/trace';
+import type {Overlay, TrackBounds} from '../../public/track';
 import {CPU_SLICE_URI_PREFIX, uriForSchedTrack} from './common';
 
 const MARGIN = 3;
@@ -34,10 +35,8 @@ const DIAMOND_SIZE = 8;
 const ARROW_HEIGHT = 12;
 
 export class WakerOverlay implements Overlay {
-  private readonly limiter = new AsyncLimiter();
   private readonly trace: Trace;
-  private readonly wakeupCache = new WeakMap<Selection, SchedWakeupInfo>();
-  private cachedSelection?: Selection;
+  private readonly wakeupSlot = new QuerySlot<SchedWakeupInfo | undefined>();
 
   constructor(trace: Trace) {
     this.trace = trace;
@@ -48,34 +47,34 @@ export class WakerOverlay implements Overlay {
     timescale: TimeScale,
     size: Size2D,
     renderedTracks: ReadonlyArray<TrackBounds>,
+    colors: CanvasColors,
   ): void {
     const selection = this.trace.selection.selection;
 
     // Get out if selection is not a CPU slice.
     if (!this.cpuSliceTrackSelected(selection)) {
-      this.cachedSelection = undefined;
       return;
     }
 
-    // Compare the current selection with the cached one to determine if it has
-    // changed and we need to start loading new wakeup info.
-    if (this.cachedSelection !== selection) {
-      this.cachedSelection = selection;
-      this.limiter.schedule(async () => {
-        const wakeupInfo = await this.loadWakeupInfo(selection);
-        if (!wakeupInfo) return;
-        this.wakeupCache.set(selection, wakeupInfo);
-      });
-    }
+    // Declaratively fetch wakeup info - QuerySlot handles caching and scheduling
+    const result = this.wakeupSlot.use({
+      key: {eventId: selection.eventId},
+      queryFn: () => this.loadWakeupInfo(selection),
+    });
 
-    // Check if we have the wakeup info cached, get out if not.
-    const wakeup = this.wakeupCache.get(selection);
-    if (!wakeup || !wakeup.wakeupTs) {
+    const wakeup = result.data;
+    if (!wakeup?.wakeupTs) {
       return;
     }
 
     // Draw the vertical line at the wakeup timestamp
-    this.drawWakeupLine(canvasCtx, timescale, size.height, wakeup.wakeupTs);
+    drawVerticalLineAtTime(
+      canvasCtx,
+      timescale,
+      wakeup.wakeupTs,
+      size.height,
+      colors.COLOR_TIMELINE_OVERLAY,
+    );
 
     // Draw the marker on the waker CPU track
     if (wakeup.wakerCpu !== undefined) {
@@ -85,6 +84,7 @@ export class WakerOverlay implements Overlay {
         renderedTracks,
         wakeup.wakeupTs,
         wakeup.wakerCpu,
+        colors.COLOR_TIMELINE_OVERLAY,
       );
     }
 
@@ -95,6 +95,9 @@ export class WakerOverlay implements Overlay {
       wakeup.wakeupTs,
       selection.trackUri,
       selection.ts,
+      colors.COLOR_TIMELINE_OVERLAY,
+      colors.COLOR_BACKGROUND,
+      colors.COLOR_TEXT,
     );
   }
 
@@ -119,21 +122,13 @@ export class WakerOverlay implements Overlay {
     return cache;
   }
 
-  private drawWakeupLine(
-    canvasCtx: CanvasRenderingContext2D,
-    timescale: TimeScale,
-    height: number,
-    wakeupTs: time,
-  ): void {
-    drawVerticalLineAtTime(canvasCtx, timescale, wakeupTs, height, `black`);
-  }
-
   private drawWakerMarker(
     canvasCtx: CanvasRenderingContext2D,
     timescale: TimeScale,
     renderedTracks: ReadonlyArray<TrackBounds>,
     wakeupTs: time,
     wakerCpu: number,
+    color: string,
   ): void {
     const wakerCpuTrackUri = uriForSchedTrack(wakerCpu);
     const wakerTrack = renderedTracks.find(
@@ -152,7 +147,7 @@ export class WakerOverlay implements Overlay {
     canvasCtx.beginPath();
     const yCenter = MARGIN + rectHeight / 2;
     canvasCtx.moveTo(wakeupPosPx, yCenter + DIAMOND_SIZE);
-    canvasCtx.fillStyle = 'black';
+    canvasCtx.fillStyle = color;
     canvasCtx.lineTo(wakeupPosPx + DIAMOND_SIZE * 0.75, yCenter);
     canvasCtx.lineTo(wakeupPosPx, yCenter - DIAMOND_SIZE);
     canvasCtx.lineTo(wakeupPosPx - DIAMOND_SIZE * 0.75, yCenter);
@@ -167,6 +162,9 @@ export class WakerOverlay implements Overlay {
     wakeupTs: time,
     wakedTrackUri: string,
     wakedSliceTs: time,
+    arrowColor: string,
+    backgroundColor: string,
+    textColor: string,
   ): void {
     const wakedTrack = renderedTracks.find(
       (track) => wakedTrackUri === track.node.uri,
@@ -191,6 +189,7 @@ export class WakerOverlay implements Overlay {
       MARGIN + rectHeight,
       latencyWidthPx,
       latencyWidthPx >= 20, // Only draw arrow heads if width is sufficient
+      arrowColor,
     );
 
     // Draw latency text if space permits
@@ -203,17 +202,19 @@ export class WakerOverlay implements Overlay {
       const textBgY = MARGIN + rectHeight - ARROW_HEIGHT;
 
       // Semi-transparent background for text
-      canvasCtx.fillStyle = 'rgba(255,255,255,0.7)';
+      canvasCtx.globalAlpha = 0.7;
+      canvasCtx.fillStyle = backgroundColor;
       canvasCtx.fillRect(
         textX - measured.width / 2 - 1,
         textBgY,
         measured.width + 2,
         ARROW_HEIGHT - 1, // Height adjusted to fit within arrow bounds
       );
+      canvasCtx.globalAlpha = 1.0;
 
       // Latency text
       canvasCtx.textBaseline = 'bottom';
-      canvasCtx.fillStyle = 'black';
+      canvasCtx.fillStyle = textColor;
       canvasCtx.textAlign = 'center';
       canvasCtx.fillText(displayText, textX, textY);
     }

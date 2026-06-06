@@ -12,127 +12,281 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-/*
-TODO(stevegolton):
-- Add debug track button....
-*/
-
 import m from 'mithril';
-import {findRef, toHTMLElement} from '../../base/dom_utils';
-import {download} from '../../base/download_utils';
-import {stringifyJsonWithBigints} from '../../base/json_utils';
-import {assertExists} from '../../base/logging';
+import {Engine} from 'syntaqlite';
+import {assetSrc} from '../../base/assets';
 import {Icons} from '../../base/semantic_icons';
-import {
-  formatAsDelimited,
-  formatAsMarkdownTable,
-  QueryResponse,
-} from '../../components/query_table/queries';
-import {DataGridDataSource} from '../../components/widgets/data_grid/common';
-import {DataGrid} from '../../components/widgets/data_grid/data_grid';
-import {InMemoryDataSource} from '../../components/widgets/data_grid/in_memory_data_source';
+import type {QueryResponse} from '../../components/query_table/queries';
 import {QueryHistoryComponent} from '../../components/widgets/query_history';
-import {Trace} from '../../public/trace';
+import type {Setting} from '../../public/settings';
+import type {Trace} from '../../public/trace';
 import {Box} from '../../widgets/box';
 import {Button, ButtonVariant} from '../../widgets/button';
 import {Callout} from '../../widgets/callout';
 import {Intent} from '../../widgets/common';
 import {Editor} from '../../widgets/editor';
+import {EmptyState} from '../../widgets/empty_state';
 import {HotkeyGlyphs} from '../../widgets/hotkey_glyphs';
-import {MenuItem, PopupMenu} from '../../widgets/menu';
-import {ResizeHandle} from '../../widgets/resize_handle';
+import {Spinner} from '../../widgets/spinner';
+import {SplitPanel} from '../../widgets/split_panel';
+import {Tabs, type TabsTab} from '../../widgets/tabs';
 import {Stack, StackAuto} from '../../widgets/stack';
-import {Icon} from '../../widgets/icon';
+import {Anchor} from '../../widgets/anchor';
+import SqlModulesPlugin from '../dev.perfetto.SqlModules';
+import {TableList} from './table_list';
+import {ResultsTable} from './results_table';
 
-class CopyHelper {
-  private _copied = false;
-  private timeoutId: ReturnType<typeof setTimeout> | undefined;
-  private readonly timeout: number;
+const HIDE_PERFETTO_SQL_AGENT_BANNER_KEY = 'hidePerfettoSqlAgentBanner';
 
-  constructor(timeout = 2000) {
-    this.timeout = timeout;
-  }
-
-  get copied(): boolean {
-    return this._copied;
-  }
-
-  async copy(text: string) {
-    await navigator.clipboard.writeText(text);
-    this._copied = true;
-    m.redraw();
-
-    clearTimeout(this.timeoutId);
-    this.timeoutId = setTimeout(() => {
-      this._copied = false;
-      m.redraw();
-    }, this.timeout);
-  }
+// Represents a single query editor tab with its own state.
+export interface QueryEditorTab {
+  readonly id: string;
+  editorText: string;
+  queryId?: number; // Unique ID associated with the current query result (session unique only, not universally unique).
+  queryResult?: QueryResponse;
+  isLoading: boolean;
+  title: string;
 }
 
 export interface QueryPageAttrs {
+  // The trace to run queries against.
   readonly trace: Trace;
-  readonly editorText: string;
-  readonly executedQuery?: string;
-  readonly queryResult?: QueryResponse;
-  onEditorContentUpdate?(content: string): void;
-  onExecute?(query: string): void;
+
+  // All editor tabs.
+  readonly editorTabs: QueryEditorTab[];
+
+  // The currently active editor tab ID.
+  readonly activeTabId: string;
+
+  // Called when the content of an editor is updated.
+  onEditorContentUpdate?(tabId: string, content: string): void;
+
+  // Called when the user requests to execute a query.
+  onExecute?(tabId: string, query: string): void;
+
+  // Called when the user switches to a different tab.
+  onTabChange?(tabId: string): void;
+
+  // Called when the user closes a tab.
+  onTabClose?(tabId: string): void;
+
+  // Called when the user wants to add a new tab.
+  onTabAdd?(
+    tabName?: string,
+    initialQuery?: string,
+    autoExecute?: boolean,
+  ): void;
+
+  // Called when the user renames a tab.
+  onTabRename?(tabId: string, newName: string): void;
+
+  // Called when the user reorders tabs via drag and drop.
+  // draggedTabId is the tab being moved, beforeTabId is the tab it should be
+  // placed before (or undefined if moved to the end).
+  onTabReorder?(draggedTabId: string, beforeTabId: string | undefined): void;
+
+  readonly sidebarVisibleSetting: Setting<boolean>;
 }
 
 export class QueryPage implements m.ClassComponent<QueryPageAttrs> {
-  private dataSource?: DataGridDataSource;
-  private editorHeight: number = 0;
-  private editorElement?: HTMLElement;
-  private dataGridCopyHelper = new CopyHelper();
+  // Lazily-initialized SQL formatter engine, scoped to this component instance.
+  private formatterEnginePromise?: Promise<Engine>;
 
-  oncreate({dom}: m.VnodeDOM<QueryPageAttrs>) {
-    this.editorElement = toHTMLElement(assertExists(findRef(dom, 'editor')));
-    this.editorElement.style.height = '200px';
-  }
-
-  onbeforeupdate(
-    vnode: m.Vnode<QueryPageAttrs>,
-    oldVnode: m.Vnode<QueryPageAttrs>,
-  ) {
-    // Update the datasource if present
-    if (vnode.attrs.queryResult !== oldVnode.attrs.queryResult) {
-      if (vnode.attrs.queryResult) {
-        this.dataSource = new InMemoryDataSource(vnode.attrs.queryResult.rows);
-      } else {
-        this.dataSource = undefined;
-      }
+  private getFormatterEngine(): Promise<Engine> {
+    if (this.formatterEnginePromise === undefined) {
+      const engine = new Engine({
+        runtimeJsPath: assetSrc('assets/syntaqlite-runtime.js'),
+        runtimeWasmPath: assetSrc('assets/syntaqlite-runtime.wasm'),
+      });
+      this.formatterEnginePromise = (async () => {
+        await engine.load();
+        const binding = await engine.loadDialectFromUrl(
+          assetSrc('assets/syntaqlite-perfetto.wasm'),
+          'syntaqlite_perfetto_dialect_template',
+        );
+        engine.setDialectPointer(binding.ptr);
+        return engine;
+      })();
     }
+    return this.formatterEnginePromise;
   }
 
   view({attrs}: m.CVnode<QueryPageAttrs>) {
+    const {editorTabs, activeTabId} = attrs;
+    const sidebarVisible = attrs.sidebarVisibleSetting.get();
+
+    // Build editor tabs for the left panel
+    const leftTabs: TabsTab[] = editorTabs.map((tab) => ({
+      key: tab.id,
+      title: tab.title,
+      leftIcon: 'code',
+      closeButton: editorTabs.length > 1,
+      content: this.renderEditorTabContent(attrs, tab),
+    }));
+
+    const leftPanel = m(Tabs, {
+      className: 'pf-query-page__editor-tabs',
+      tabs: leftTabs,
+      activeTabKey: activeTabId,
+      reorderable: true,
+      onTabChange: (key) => attrs.onTabChange?.(key),
+      onTabRename: (key, newTitle) => {
+        attrs.onTabRename?.(key, newTitle);
+      },
+      onTabClose: (key) => attrs.onTabClose?.(key),
+      onTabReorder: (draggedKey, beforeKey) =>
+        attrs.onTabReorder?.(draggedKey, beforeKey),
+      newTabContent: [
+        m(Button, {
+          icon: 'add',
+          className: 'pf-tabs__new-tab-btn',
+          onclick: () => attrs.onTabAdd?.(),
+        }),
+        m('.pf-query-page__tab-spacer'),
+        m(Button, {
+          icon: sidebarVisible ? 'right_panel_close' : 'right_panel_open',
+          title: sidebarVisible ? 'Hide sidebar' : 'Show sidebar',
+          onclick: () => attrs.sidebarVisibleSetting.set(!sidebarVisible),
+          active: sidebarVisible,
+        }),
+      ],
+    });
+
+    const activeTab = editorTabs.find((t) => t.id === activeTabId);
+
+    const sidebarPanel = m(Tabs, {
+      className: 'pf-query-page__sidebar',
+      tabs: [
+        {
+          key: 'history',
+          title: 'History',
+          leftIcon: 'history',
+          content: m(QueryHistoryComponent, {
+            className: 'pf-query-page__history',
+            trace: attrs.trace,
+            runQuery: (query: string) => {
+              if (activeTab) {
+                attrs.onExecute?.(activeTab.id, query);
+              }
+            },
+            setQuery: (query: string) => {
+              if (activeTab) {
+                attrs.onEditorContentUpdate?.(activeTab.id, query);
+              }
+            },
+          }),
+        },
+        {
+          key: 'tables',
+          title: 'Tables',
+          leftIcon: 'table_chart',
+          content: this.renderTablesTab(attrs),
+        },
+      ],
+    });
+
+    if (!sidebarVisible) {
+      return m('.pf-query-page', leftPanel);
+    }
+
     return m(
       '.pf-query-page',
+      m(SplitPanel, {
+        direction: 'horizontal',
+        initialSplit: {pixels: 500},
+        controlledPanel: 'second',
+        minSize: 100,
+        firstPanel: leftPanel,
+        secondPanel: sidebarPanel,
+      }),
+    );
+  }
+
+  private renderEditorTabContent(
+    attrs: QueryPageAttrs,
+    tab: QueryEditorTab,
+  ): m.Children {
+    const {trace} = attrs;
+
+    const editorPanel = m('.pf-query-page__editor-panel', [
       m(Box, {className: 'pf-query-page__toolbar'}, [
         m(Stack, {orientation: 'horizontal'}, [
           m(Button, {
             label: 'Run Query',
             icon: 'play_arrow',
-            intent: Intent.Primary,
+            loading: tab.isLoading,
+            intent: tab.isLoading ? Intent.None : Intent.Primary,
             variant: ButtonVariant.Filled,
             onclick: () => {
-              attrs.onExecute?.(attrs.editorText);
+              attrs.onExecute?.(tab.id, tab.editorText);
             },
           }),
           m(
             Stack,
-            {orientation: 'horizontal', className: 'pf-query-page__hotkeys'},
+            {
+              orientation: 'horizontal',
+              className: 'pf-query-page__hotkeys',
+            },
             'or press',
             m(HotkeyGlyphs, {hotkey: 'Mod+Enter'}),
           ),
           m(StackAuto), // The spacer pushes the following buttons to the right.
-          m(CopyToClipboardButton, {
-            textToCopy: attrs.editorText,
-            title: 'Copy query to clipboard',
-            label: 'Copy Query',
+          m(Button, {
+            label: 'Format',
+            icon: 'format_align_left',
+            title: 'Auto-format the SQL query',
+            onclick: () => this.formatSql(attrs, tab.id, tab.editorText),
           }),
+          trace.isInternalUser &&
+            m(Button, {
+              icon: 'wand_stars',
+              title:
+                'Generate SQL queries with the Perfetto SQL Agent! Give feedback: go/perfetto-llm-bug',
+              label: 'Generate SQL Queries with AI',
+              onclick: () => {
+                window.open('http://go/perfetto-sql-agent', '_blank');
+              },
+            }),
         ]),
       ]),
-      attrs.editorText.includes('"') &&
+      this.shouldDisplayPerfettoSqlAgentBanner(attrs) &&
+        m(
+          Box,
+          m(
+            Callout,
+            {
+              icon: 'wand_stars',
+              dismissible: true,
+              onDismiss: () => {
+                this.hidePerfettoSqlAgentBanner();
+              },
+            },
+            [
+              'Try out the ',
+              m(
+                Anchor,
+                {
+                  href: 'http://go/perfetto-sql-agent',
+                  target: '_blank',
+                  icon: Icons.ExternalLink,
+                },
+                'Perfetto SQL Agent',
+              ),
+              ' to generate SQL queries and ',
+              m(
+                Anchor,
+                {
+                  href: 'http://go/perfetto-llm-user-guide#report-issues',
+                  target: '_blank',
+                  icon: Icons.ExternalLink,
+                },
+                'give feedback',
+              ),
+              '!',
+            ],
+          ),
+        ),
+      tab.editorText.includes('"') &&
         m(
           Box,
           m(
@@ -144,187 +298,107 @@ export class QueryPage implements m.ClassComponent<QueryPageAttrs> {
           ),
         ),
       m(Editor, {
-        ref: 'editor',
         language: 'perfetto-sql',
-        text: attrs.editorText,
-        onUpdate: attrs.onEditorContentUpdate,
-        onExecute: attrs.onExecute,
+        text: tab.editorText,
+        onUpdate: (content) => attrs.onEditorContentUpdate?.(tab.id, content),
+        onExecute: (query) => attrs.onExecute?.(tab.id, query),
+        onFormat: (text) => this.formatSql(attrs, tab.id, text),
       }),
-      m(ResizeHandle, {
-        onResize: (deltaPx: number) => {
-          this.editorHeight += deltaPx;
-          this.editorElement!.style.height = `${this.editorHeight}px`;
+    ]);
+
+    const resp = tab.queryResult;
+    const resultsPanel = resp
+      ? m(ResultsTable, {
+          key: tab.queryId, // Force remount when query changes to reset internal state
+          data: resp.error
+            ? {kind: 'error', errorMessage: resp.error}
+            : {
+                kind: 'success',
+                columns: resp.columns,
+                rows: resp.rows,
+                rowCount: resp.totalRowCount,
+                queryTimeMs: resp.durationMs,
+                query: resp.query,
+                lastStatementSql: resp.lastStatementSql,
+                statementCount: resp.statementCount,
+                statementWithOutputCount: resp.statementWithOutputCount,
+              },
+          fillHeight: true,
+          trace,
+          onIdClick: (sqlTable, id, doubleClick) => {
+            trace.navigate('#!/viewer');
+            trace.selection.selectSqlEvent(sqlTable, id, {
+              switchToCurrentSelectionTab: doubleClick,
+              scrollToSelection: true,
+            });
+          },
+        })
+      : m(EmptyState, {
+          title: 'Query results will appear here',
+          fillHeight: true,
+        });
+
+    return m(SplitPanel, {
+      direction: 'vertical',
+      initialSplit: {percent: 50},
+      minSize: 100,
+      firstPanel: editorPanel,
+      secondPanel: resultsPanel,
+    });
+  }
+
+  private renderTablesTab(attrs: QueryPageAttrs): m.Children {
+    const sqlModulesPlugin = attrs.trace.plugins.getPlugin(SqlModulesPlugin);
+    const sqlModules = sqlModulesPlugin.getSqlModules();
+
+    if (!sqlModules) {
+      return m(
+        EmptyState,
+        {
+          title: 'Loading tables...',
+          icon: 'hourglass_empty',
+          fillHeight: true,
         },
-        onResizeStart: () => {
-          this.editorHeight = this.editorElement!.clientHeight;
-        },
-      }),
-      this.dataSource &&
-        attrs.queryResult &&
-        this.renderQueryResult(attrs.queryResult, this.dataSource),
-      m(QueryHistoryComponent, {
-        className: 'pf-query-page__history',
-        trace: attrs.trace,
-        runQuery: (query: string) => {
-          attrs.onExecute?.(query);
-        },
-        setQuery: (query: string) => {
-          attrs.onEditorContentUpdate?.(query);
-        },
-      }),
+        m(Spinner),
+      );
+    }
+
+    return m(TableList, {
+      sqlModules,
+      onQueryTable: (tableName, query) => {
+        attrs.onTabAdd?.(tableName, query, true);
+      },
+    });
+  }
+
+  private shouldDisplayPerfettoSqlAgentBanner(attrs: QueryPageAttrs) {
+    return (
+      attrs.trace.isInternalUser &&
+      localStorage.getItem(HIDE_PERFETTO_SQL_AGENT_BANNER_KEY) !== 'true'
     );
   }
 
-  private renderQueryResult(
-    queryResult: QueryResponse,
-    dataSource: DataGridDataSource,
-  ) {
-    const queryTimeString = `${queryResult.durationMs.toFixed(1)} ms`;
-    if (queryResult.error) {
-      return m(
-        '.pf-query-page__query-error',
-        `SQL error: ${queryResult.error}`,
-      );
-    } else {
-      return [
-        queryResult.statementWithOutputCount > 1 &&
-          m(Box, [
-            m(Callout, {icon: 'warning', intent: Intent.None}, [
-              `${queryResult.statementWithOutputCount} out of ${queryResult.statementCount} `,
-              'statements returned a result. ',
-              'Only the results for the last statement are displayed.',
-            ]),
-          ]),
-        m(DataGrid, {
-          className: 'pf-query-page__results',
-          data: dataSource,
-          columns: queryResult.columns.map((c) => ({name: c})),
-          toolbarItemsLeft: m(
-            'span.pf-query-page__elapsed-time',
-            {title: `This query returned in ${queryTimeString}`},
-            [m(Icon, {icon: 'timer'}), ' ', queryTimeString],
-          ),
-          toolbarItemsRight: [
-            this.renderCopyButton(queryResult),
-            this.renderDownloadButton(queryResult),
-          ],
-        }),
-      ];
+  private hidePerfettoSqlAgentBanner() {
+    localStorage.setItem(HIDE_PERFETTO_SQL_AGENT_BANNER_KEY, 'true');
+  }
+
+  private async formatSql(attrs: QueryPageAttrs, tabId: string, text: string) {
+    try {
+      const engine = await this.getFormatterEngine();
+      const result = engine.runFmt(text, {
+        lineWidth: 80,
+        indentWidth: 2,
+        keywordCase: 1,
+        semicolons: true,
+      });
+      if (result.ok) {
+        attrs.onEditorContentUpdate?.(tabId, result.text);
+        m.redraw();
+      } else {
+        console.error('SQL formatting failed', result.text);
+      }
+    } catch (e) {
+      console.error('SQL formatting failed', e);
     }
   }
-
-  private renderCopyButton(resp: QueryResponse) {
-    const helper = this.dataGridCopyHelper;
-    const label = helper.copied ? 'Copied' : 'Copy';
-    const icon = helper.copied ? Icons.Check : Icons.Copy;
-    const intent = helper.copied ? Intent.Success : Intent.None;
-
-    return m(
-      PopupMenu,
-      {
-        trigger: m(Button, {
-          icon,
-          intent,
-          title: 'Copy results to clipboard',
-          label,
-        }),
-      },
-      [
-        m(MenuItem, {
-          label: 'TSV',
-          onclick: async () => {
-            const content = formatAsDelimited(resp);
-            await helper.copy(content);
-          },
-        }),
-        m(MenuItem, {
-          label: 'Markdown',
-          onclick: async () => {
-            const content = formatAsMarkdownTable(resp);
-            await helper.copy(content);
-          },
-        }),
-        m(MenuItem, {
-          label: 'JSON',
-          onclick: async () => {
-            const content = stringifyJsonWithBigints(resp.rows);
-            await helper.copy(content);
-          },
-        }),
-      ],
-    );
-  }
-
-  private renderDownloadButton(resp: QueryResponse) {
-    return m(
-      PopupMenu,
-      {
-        trigger: m(Button, {
-          icon: Icons.Download,
-          title: 'Download data',
-          label: 'Download',
-        }),
-      },
-      [
-        m(MenuItem, {
-          label: 'TSV',
-          onclick: () => {
-            const content = formatAsDelimited(resp);
-            download({
-              content,
-              mimeType: 'text/tab-separated-values',
-              fileName: 'query_result.tsv',
-            });
-          },
-        }),
-        m(MenuItem, {
-          label: 'Markdown',
-          onclick: () => {
-            const content = formatAsMarkdownTable(resp);
-            download({
-              content,
-              mimeType: 'text/markdown',
-              fileName: 'query_result.md',
-            });
-          },
-        }),
-        m(MenuItem, {
-          label: 'JSON',
-          onclick: () => {
-            const content = stringifyJsonWithBigints(resp.rows, 2);
-            download({
-              content,
-              mimeType: 'text/json',
-              fileName: 'query_result.json',
-            });
-          },
-        }),
-      ],
-    );
-  }
-}
-
-interface CopyToClipboardButtonAttrs {
-  readonly textToCopy: string;
-  readonly title?: string;
-  readonly label?: string;
-}
-
-function CopyToClipboardButton() {
-  const helper = new CopyHelper();
-
-  return {
-    view({attrs}: m.Vnode<CopyToClipboardButtonAttrs>): m.Children {
-      const label = helper.copied ? 'Copied' : attrs.label;
-      return m(Button, {
-        title: attrs.title ?? 'Copy to clipboard',
-        icon: helper.copied ? Icons.Check : Icons.Copy,
-        intent: helper.copied ? Intent.Success : Intent.None,
-        label,
-        onclick: async () => {
-          await helper.copy(attrs.textToCopy);
-        },
-      });
-    },
-  };
 }

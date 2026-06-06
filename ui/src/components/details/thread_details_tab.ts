@@ -13,13 +13,13 @@
 // limitations under the License.
 
 import m from 'mithril';
-import {Tab} from '../../public/tab';
-import {Utid} from '../sql_utils/core_types';
+import type {Tab} from '../../public/tab';
+import type {Utid} from '../sql_utils/core_types';
 import {DetailsShell} from '../../widgets/details_shell';
 import {GridLayout, GridLayoutColumn} from '../../widgets/grid_layout';
 import {Section} from '../../widgets/section';
 import {Details, DetailsSchema as d} from '../widgets/sql/details/details';
-import {Trace} from '../../public/trace';
+import type {Trace} from '../../public/trace';
 
 export class ThreadDetailsTab implements Tab {
   private data: Details;
@@ -27,7 +27,7 @@ export class ThreadDetailsTab implements Tab {
   // TODO(altimin): Ideally, we would not require the tid to be passed in, but
   // fetch it from the underlying data instead. See comment in ProcessDetailsTab
   // for more details.
-  constructor(private args: {trace: Trace; utid: Utid; tid?: number}) {
+  constructor(private args: {trace: Trace; utid: Utid; tid?: bigint}) {
     this.data = new Details(args.trace, 'thread', args.utid, {
       'tid': d.Value('tid'),
       'Name': d.Value('name'),

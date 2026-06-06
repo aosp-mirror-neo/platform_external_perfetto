@@ -14,7 +14,7 @@
 # limitations under the License.
 
 from python.generators.diff_tests.testing import Path, DataPath, Metric, Systrace
-from python.generators.diff_tests.testing import Csv, Json, TextProto, BinaryProto
+from python.generators.diff_tests.testing import Csv, Json, TextProto, BinaryProto, MetricV2SpecTextproto
 from python.generators.diff_tests.testing import DiffTestBlueprint
 from python.generators.diff_tests.testing import TestSuite
 from python.generators.diff_tests.testing import PrintProfileProto
@@ -389,59 +389,60 @@ class AndroidMetrics(TestSuite):
         wattson_app_startup_rails {
           metric_version: 4
           power_model_version: 1
+          is_crude_estimate: 0
           period_info {
             period_id: 1
-            period_dur: 384847255
+            period_dur: 385136434
             cpu_subsystem {
-              estimated_mw: 4583.7715
-              estimated_mws: 1764.0519
+              estimated_mw: 4583.882324
+              estimated_mws: 1765.420166
               policy0 {
-                estimated_mw: 573.6028
-                estimated_mws: 220.74945
+                estimated_mw: 573.628662
+                estimated_mws: 220.925293
                 cpu0 {
-                  estimated_mw: 147.79527
-                  estimated_mws: 56.878605
+                  estimated_mw: 147.795715
+                  estimated_mws: 56.921513
                 }
                 cpu1 {
-                  estimated_mw: 128.95555
-                  estimated_mws: 49.62819
+                  estimated_mw: 128.964539
+                  estimated_mws: 49.668941
                 }
                 cpu2 {
-                  estimated_mw: 126.5788
-                  estimated_mws: 48.713505
+                  estimated_mw: 126.593117
+                  estimated_mws: 48.755619
                 }
                 cpu3 {
-                  estimated_mw: 170.27313
-                  estimated_mws: 65.52915
+                  estimated_mw: 170.275269
+                  estimated_mws: 65.579208
                 }
               }
               policy4 {
-                estimated_mw: 684.18835
-                estimated_mws: 263.308014
+                estimated_mw: 684.205200
+                estimated_mws: 263.512360
                 cpu4 {
-                  estimated_mw: 344.39563
-                  estimated_mws: 132.539703
+                  estimated_mw: 344.398224
+                  estimated_mws: 132.640305
                 }
                 cpu5 {
-                  estimated_mw: 339.7927
-                  estimated_mws: 130.768295
+                  estimated_mw: 339.806946
+                  estimated_mws: 130.872040
                 }
               }
               policy6 {
-                estimated_mw: 2163.158
-                estimated_mws: 832.48541
+                estimated_mw: 2163.280029
+                estimated_mws: 833.157959
                 cpu6 {
-                  estimated_mw: 1080.6881
-                  estimated_mws: 415.89984
+                  estimated_mw: 1080.785522
+                  estimated_mws: 416.249878
                 }
                 cpu7 {
-                  estimated_mw: 1082.47
-                  estimated_mws: 416.585602
+                  estimated_mw: 1082.494507
+                  estimated_mws: 416.908051
                 }
               }
               dsu_scu {
-                estimated_mw: 1162.8224
-                estimated_mws: 447.50897
+                estimated_mw: 1162.768677
+                estimated_mws: 447.824585
               }
             }
           }
@@ -456,35 +457,104 @@ class AndroidMetrics(TestSuite):
         wattson_trace_rails {
           metric_version: 4
           power_model_version: 1
+          is_crude_estimate: 0
           period_info {
             period_id: 1
-            period_dur: 61792677852
+            period_dur: 61793079818
             cpu_subsystem {
-              estimated_mw: 42.123608
-              estimated_mws: 2602.930420
+              estimated_mw: 42.123875
+              estimated_mws: 2602.963867
               policy0 {
-                estimated_mw: 34.71892
-                estimated_mws: 2145.375244
+                estimated_mw: 34.719143
+                estimated_mws: 2145.402832
                 cpu0 {
-                  estimated_mw: 10.705099
-                  estimated_mws: 661.496704
+                  estimated_mw: 10.705154
+                  estimated_mws: 661.504456
                 }
                 cpu1 {
-                  estimated_mw: 8.315703
-                  estimated_mws: 513.849548
+                  estimated_mw: 8.315764
+                  estimated_mws: 513.856689
                 }
                 cpu2 {
-                  estimated_mw: 7.7776227
-                  estimated_mws: 480.600128
+                  estimated_mw: 7.7776737
+                  estimated_mws: 480.606415
                 }
                 cpu3 {
-                  estimated_mw: 7.9204974
-                  estimated_mws: 489.428741
+                  estimated_mw: 7.9205513
+                  estimated_mws: 489.435272
                 }
               }
               dsu_scu {
-                estimated_mw: 7.404684
-                estimated_mws: 457.555267
+                estimated_mw: 7.4047313
+                estimated_mws: 457.561157
+              }
+            }
+          }
+        }
+        """))
+
+  def test_wattson_trace_rails_wo_cpuidle(self):
+    return DiffTestBlueprint(
+        trace=DataPath('wattson_tk4_aot.pb'),
+        query=Metric("wattson_trace_rails"),
+        out=Csv("""
+        wattson_trace_rails {
+          metric_version: 4
+          power_model_version: 1
+          is_crude_estimate: 1
+          period_info {
+            period_id: 1
+            period_dur: 16532191699
+            cpu_subsystem {
+              estimated_mw: 138.959335
+              estimated_mws: 2297.302246
+              policy0 {
+                estimated_mw: 48.416279
+                estimated_mws: 800.427185
+                cpu0 {
+                  estimated_mw: 11.371411
+                  estimated_mws: 187.994354
+                }
+                cpu1 {
+                  estimated_mw: 12.886018
+                  estimated_mws: 213.034119
+                }
+                cpu2 {
+                  estimated_mw: 12.652553
+                  estimated_mws: 209.174423
+                }
+                cpu3 {
+                  estimated_mw: 11.506296
+                  estimated_mws: 190.224289
+                }
+              }
+              policy4 {
+                estimated_mw: 22.661949
+                estimated_mws: 374.651703
+                cpu4 {
+                  estimated_mw: 9.433892
+                  estimated_mws: 155.962921
+                }
+                cpu5 {
+                  estimated_mw: 6.5253134
+                  estimated_mws: 107.877731
+                }
+                cpu6 {
+                  estimated_mw: 6.702744
+                  estimated_mws: 110.811043
+                }
+              }
+              policy7 {
+                estimated_mw: 19.993582
+                estimated_mws: 330.537750
+                cpu7 {
+                  estimated_mw: 19.993582
+                  estimated_mws: 330.537750
+                }
+              }
+              dsu_scu {
+                estimated_mw: 47.887524
+                estimated_mws: 791.685730
               }
             }
           }
@@ -517,35 +587,36 @@ class AndroidMetrics(TestSuite):
         wattson_markers_rails {
           metric_version: 4
           power_model_version: 1
+          is_crude_estimate: 0
           period_info {
             period_id: 1
-            period_dur: 2031871358
+            period_dur: 2031888905
             cpu_subsystem {
-              estimated_mw: 46.540943
-              estimated_mws: 94.565208
+              estimated_mw: 46.541107
+              estimated_mws: 94.566360
               policy0 {
-                estimated_mw: 34.037483
-                estimated_mws: 69.159790
+                estimated_mw: 34.037655
+                estimated_mws: 69.160736
                 cpu0 {
-                  estimated_mw: 14.416655
-                  estimated_mws: 29.292788
+                  estimated_mw: 14.416669
+                  estimated_mws: 29.293070
                 }
                 cpu1 {
-                  estimated_mw: 6.641429
-                  estimated_mws: 13.494529
+                  estimated_mw: 6.641506
+                  estimated_mws: 13.494802
                 }
                 cpu2 {
-                  estimated_mw: 8.134797
-                  estimated_mws: 16.528862
+                  estimated_mw: 8.134805
+                  estimated_mws: 16.529020
                 }
                 cpu3 {
-                  estimated_mw: 4.8446035
-                  estimated_mws: 9.843612
+                  estimated_mw: 4.844675
+                  estimated_mws: 9.843842
                 }
               }
               dsu_scu {
-                estimated_mw: 12.503458
-                estimated_mws: 25.405418
+                estimated_mw: 12.503453
+                estimated_mws: 25.405626
               }
             }
           }
@@ -569,3 +640,52 @@ class AndroidMetrics(TestSuite):
         trace=DataPath('android_calculator_startup.pb'),
         query=Metric("wattson_app_startup_threads"),
         out=Path('wattson_app_startup_threads.out'))
+
+  def test_wattson_v2_threads_aggregation(self):
+    return DiffTestBlueprint(
+        trace=DataPath('sysui_qsmedia_microbenchmark.pb'),
+        query=MetricV2SpecTextproto(r"""
+          id: "wattson_v2_threads"
+          dimensions: "period_id"
+          dimensions: "period_dur"
+          dimensions: "utid"
+          dimensions: "tid"
+          dimensions: "pid"
+          dimensions: "thread_name"
+          dimensions: "process_name"
+          dimensions: "estimated_mws"
+          dimensions: "idle_transitions_mws"
+          dimensions: "total_mws"
+          value: "estimated_mw"
+          query {
+            sql {
+              sql: "SELECT * FROM wattson_threads_aggregation!(wattson_window_atrace_apps)"
+            }
+            referenced_modules: "wattson.aggregation"
+            referenced_modules: "wattson.windows"
+          }
+        """),
+        out=Path('wattson_v2_threads_aggregation.out'))
+
+  def test_wattson_v2_rails_aggregation(self):
+    return DiffTestBlueprint(
+        trace=DataPath('sysui_qsmedia_microbenchmark.pb'),
+        query=MetricV2SpecTextproto(r"""
+          id: "wattson_v2_rails"
+          dimensions: "period_id"
+          dimensions: "period_dur"
+          dimensions: "subsystem"
+          dimensions: "breakdown_type"
+          dimensions: "component_id"
+          dimensions: "parent_id"
+          dimensions: "estimated_mws"
+          value: "estimated_mw"
+          query {
+            sql {
+              sql: "SELECT * FROM wattson_rails_aggregation!(wattson_window_atrace_apps)"
+            }
+            referenced_modules: "wattson.aggregation"
+            referenced_modules: "wattson.windows"
+          }
+        """),
+        out=Path('wattson_v2_rails_aggregation.out'))

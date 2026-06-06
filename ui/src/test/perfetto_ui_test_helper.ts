@@ -14,15 +14,16 @@
 
 import {
   expect,
-  Locator,
-  Page,
-  PageAssertionsToHaveScreenshotOptions,
+  type Locator,
+  type Page,
+  type PageAssertionsToHaveScreenshotOptions,
 } from '@playwright/test';
 import fs from 'fs';
 import path from 'path';
-import {IdleDetectorWindow} from '../frontend/idle_detector_interface';
-import {assertExists} from '../base/logging';
-import {Size2D} from '../base/geom';
+import type {IdleDetectorWindow} from '../frontend/idle_detector_interface';
+import {assertExists} from '../base/assert';
+import type {Size2D} from '../base/geom';
+import type {AppImpl} from '../core/app_impl';
 
 export class PerfettoTestHelper {
   private cachedSidebarSize?: Size2D;
@@ -44,6 +45,7 @@ export class PerfettoTestHelper {
   async navigate(fragment: string): Promise<void> {
     await this.page.goto('/?testing=1' + fragment);
     await this.waitForPerfettoIdle();
+    await this.applyTestingStyles();
     await this.page.click('body');
   }
 
@@ -60,12 +62,35 @@ export class PerfettoTestHelper {
       localStorage.setItem('dismissedPanningHint', 'true'),
     );
     const tracePath = this.getTestTracePath(traceName);
-    assertExists(file).setInputFiles(tracePath);
+    await assertExists(file).setInputFiles(tracePath);
     await this.waitForPerfettoIdle();
+    await this.applyTestingStyles();
     await this.page.mouse.move(0, 0);
   }
 
-  waitForPerfettoIdle(idleHysteresisMs?: number): Promise<void> {
+  /**
+   * Applies styles to minimize rendering differences between Mac and Linux.
+   */
+  private async applyTestingStyles(): Promise<void> {
+    await this.page.addStyleTag({
+      content: `
+        body {
+          -webkit-font-smoothing: antialiased !important;
+          font-kerning: none !important;
+        }
+        .pf-test-volatile {
+          visibility: hidden !important;
+        }
+      `,
+    });
+  }
+
+  async waitForPerfettoIdle(idleHysteresisMs?: number): Promise<void> {
+    await this.page.waitForFunction(
+      () =>
+        typeof (window as {} as {waitForPerfettoIdle?: unknown})
+          .waitForPerfettoIdle === 'function',
+    );
     return this.page.evaluate(
       async (ms) =>
         (window as {} as IdleDetectorWindow).waitForPerfettoIdle(ms),
@@ -75,11 +100,19 @@ export class PerfettoTestHelper {
 
   async waitForIdleAndScreenshot(
     screenshotName: string,
-    opts?: PageAssertionsToHaveScreenshotOptions,
+    opts?: PageAssertionsToHaveScreenshotOptions & {locator?: Locator},
   ) {
     await this.page.mouse.move(0, 0); // Move mouse out of the way.
     await this.waitForPerfettoIdle();
-    await expect.soft(this.page).toHaveScreenshot(screenshotName, opts);
+
+    const {locator, ...screenshotOpts} = opts ?? {};
+    const target = locator ?? this.page;
+
+    // Call the original expect with the combined masks.
+    await expect.soft(target).toHaveScreenshot(screenshotName, {
+      ...screenshotOpts,
+      mask: opts?.mask,
+    });
   }
 
   async toggleTrackGroup(locator: Locator) {
@@ -91,8 +124,9 @@ export class PerfettoTestHelper {
     return (trackGroup ?? this.page).locator(`.pf-track[ref="${name}"]`);
   }
 
-  pinTrackUsingShellBtn(track: Locator) {
-    track.locator('button[title="Pin to top"]').click({force: true});
+  async pinTrackUsingShellBtn(track: Locator) {
+    await track.locator('.pf-track__shell').hover();
+    await track.locator('button[title="Pin to top"]').click();
   }
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -100,6 +134,12 @@ export class PerfettoTestHelper {
     await this.page.evaluate(
       (arg) => self.app.commands.runCommand(arg.cmdId, ...arg.args),
       {cmdId, args},
+    );
+  }
+
+  async disableOmniboxPrompt() {
+    await this.page.evaluate(() =>
+      (self.app as AppImpl).omnibox.disablePrompts(),
     );
   }
 
@@ -131,8 +171,10 @@ export class PerfettoTestHelper {
   }
 
   async switchToTab(text: string | RegExp) {
-    await this.page
-      .locator('.pf-tab-handle .pf-tab-handle__tab', {hasText: text})
-      .click();
+    await this.page.locator('.pf-drawer-panel__tab', {hasText: text}).click();
+  }
+
+  async scheduleFullRedraw(): Promise<void> {
+    await this.page.evaluate(() => self.app.raf.scheduleFullRedraw());
   }
 }

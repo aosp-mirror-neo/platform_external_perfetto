@@ -12,38 +12,37 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import {duration, Time, time} from '../../base/time';
+import {type duration, Time, type time} from '../../base/time';
 import {exists} from '../../base/utils';
-import {Engine} from '../../trace_processor/engine';
+import type {Engine} from '../../trace_processor/engine';
 import {
   LONG,
   LONG_NULL,
   NUM,
   NUM_NULL,
-  STR,
   STR_NULL,
 } from '../../trace_processor/query_result';
 import {
   constraintsToQuerySuffix,
-  SQLConstraints,
+  type SQLConstraints,
 } from '../../trace_processor/sql_utils';
 import {
   asArgSetId,
   asSliceSqlId,
   asUpid,
   asUtid,
-  SliceSqlId,
-  Upid,
-  Utid,
+  type SliceSqlId,
+  type Upid,
+  type Utid,
 } from './core_types';
-import {Arg, getArgs} from './args';
-import {getThreadInfo, ThreadInfo} from './thread';
-import {getProcessInfo, ProcessInfo} from './process';
+import {type ArgsDict, getArgs} from './args';
+import {getThreadInfo, type ThreadInfo} from './thread';
+import {getProcessInfo, type ProcessInfo} from './process';
 
 // Basic information about a slice.
 export interface SliceDetails {
   id: SliceSqlId;
-  name: string;
+  name?: string;
   ts: time;
   absTime?: string;
   dur: duration;
@@ -55,7 +54,7 @@ export interface SliceDetails {
   threadTs?: time;
   threadDur?: duration;
   category?: string;
-  args?: Arg[];
+  args?: ArgsDict;
 }
 
 async function getUtidAndUpid(
@@ -96,7 +95,7 @@ export async function getSliceFromConstraints(
     ${constraintsToQuerySuffix(constraints)}`);
   const it = query.iter({
     id: NUM,
-    name: STR,
+    name: STR_NULL,
     ts: LONG,
     dur: LONG,
     trackId: NUM,
@@ -124,7 +123,7 @@ export async function getSliceFromConstraints(
 
     result.push({
       id: asSliceSqlId(it.id),
-      name: it.name,
+      name: it.name ?? undefined,
       ts: Time.fromRaw(it.ts),
       dur: it.dur,
       trackId: it.trackId,

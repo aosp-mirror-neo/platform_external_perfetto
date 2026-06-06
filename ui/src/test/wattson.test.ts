@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import {test, Page} from '@playwright/test';
+import {test, type Page} from '@playwright/test';
 import {PerfettoTestHelper} from './perfetto_ui_test_helper';
-import {assertExists} from '../base/logging';
+import {assertExists} from '../base/assert';
 
 test.describe.configure({mode: 'serial'});
 
@@ -43,7 +43,7 @@ test('wattson aggregations', async () => {
   const wattsonGrp = pth.locateTrack('Wattson');
   await wattsonGrp.scrollIntoViewIfNeeded();
   await pth.toggleTrackGroup(wattsonGrp);
-  const cpuEstimate = pth.locateTrack('Wattson/Cpu0 Estimate', wattsonGrp);
+  const cpuEstimate = pth.locateTrack('Wattson/Cpu0 estimate', wattsonGrp);
   const coords = assertExists(await cpuEstimate.boundingBox());
   await page.keyboard.press('Escape');
   await page.mouse.move(600, coords.y + 10);

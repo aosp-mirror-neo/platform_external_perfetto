@@ -12,8 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import {Engine} from '../../trace_processor/engine';
-import {Row} from '../../trace_processor/query_result';
+import './query_table.scss';
+import type {Engine} from '../../trace_processor/engine';
+import type {Row} from '../../trace_processor/query_result';
 
 export interface QueryResponse {
   query: string;
@@ -58,7 +59,6 @@ export async function runQueryForQueryTable(
   if (maybeResult.ok) {
     const queryRes = maybeResult.value;
 
-    const durationMs = performance.now() - startMs;
     const rows: Row[] = [];
     const columns = queryRes.columns();
     for (const iter = queryRes.iter({}); iter.valid(); iter.next()) {
@@ -72,7 +72,7 @@ export async function runQueryForQueryTable(
 
     const result: QueryResponse = {
       query: sqlQuery,
-      durationMs,
+      durationMs: queryRes.elapsedTimeMs(),
       error: queryRes.error(),
       totalRowCount: queryRes.numRows(),
       columns,
@@ -99,69 +99,4 @@ export async function runQueryForQueryTable(
       lastStatementSql: '',
     };
   }
-}
-
-export interface ResponseLike {
-  readonly columns: ReadonlyArray<string>;
-  readonly rows: ReadonlyArray<Row>;
-}
-
-export function formatAsDelimited(
-  resp: ResponseLike,
-  separator: string = '\t',
-): string {
-  const lines: ReadonlyArray<string>[] = [];
-  lines.push(resp.columns);
-  for (const row of resp.rows) {
-    const line = [];
-    for (const col of resp.columns) {
-      const value = row[col];
-      line.push(value === null ? 'NULL' : `${value}`);
-    }
-    lines.push(line);
-  }
-  return lines.map((line) => line.join(separator)).join('\n');
-}
-
-export function formatAsMarkdownTable(resp: ResponseLike): string {
-  if (resp.columns.length === 0) return '';
-
-  // Convert all values to strings.
-  // rows = [header, separators, ...body]
-  const rows: ReadonlyArray<string>[] = [];
-  rows.push(resp.columns);
-  rows.push(resp.columns.map((_) => '---'));
-  for (const responseRow of resp.rows) {
-    rows.push(
-      resp.columns.map((responseCol) => {
-        const value = responseRow[responseCol];
-        return value === null ? 'NULL' : `${value}`;
-      }),
-    );
-  }
-
-  // Find the maximum width of each column.
-  const maxWidths: number[] = Array(resp.columns.length).fill(0);
-  for (const row of rows) {
-    for (let i = 0; i < resp.columns.length; i++) {
-      if (row[i].length > maxWidths[i]) {
-        maxWidths[i] = row[i].length;
-      }
-    }
-  }
-
-  const text = rows
-    .map((row, rowIndex) => {
-      // Pad each column to the maximum width with hyphens (separator row) or
-      // spaces (all other rows).
-      const expansionChar = rowIndex === 1 ? '-' : ' ';
-      const line: string[] = row.map(
-        (str, colIndex) =>
-          str + expansionChar.repeat(maxWidths[colIndex] - str.length),
-      );
-      return `| ${line.join(' | ')} |`;
-    })
-    .join('\n');
-
-  return text;
 }

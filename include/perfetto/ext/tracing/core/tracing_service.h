@@ -226,6 +226,11 @@ class PERFETTO_EXPORT_COMPONENT ConsumerEndpoint {
     // If not zero, this is stored in the trace as the configured delay (in
     // milliseconds) of the trigger that caused the clone.
     uint64_t clone_trigger_delay_ms = 0;
+
+    // If valid, and the session that should be cloned is 'write_into_file'
+    // session, traced writes the cloned session content to this file
+    // descriptor, instead of writing it in the cloned session buffers.
+    base::ScopedFile output_file_fd;
   };
   virtual void CloneSession(CloneSessionArgs) = 0;
 
@@ -308,8 +313,19 @@ struct PERFETTO_EXPORT_COMPONENT TracingServiceInitOpts {
   using CompressorFn = void (*)(std::vector<TracePacket>*);
   CompressorFn compressor_fn = nullptr;
 
-  // Whether the relay endpoint is enabled on producer transport(s).
-  bool enable_relay_endpoint = false;
+  // An (optional) list of proto extension descriptors to dump into each trace
+  // recorded. This is to support injecting protos that are known by the
+  // embedder (e.g. the Android vendor image) but not by the upstream perfetto.
+  // See RFC-0017.
+  struct ProtoExtensionDescriptor {
+    std::string name;
+    const uint8_t* start = nullptr;
+    size_t size = 0;
+    bool gzipped = false;
+  };
+  // The caller owns the pointed memory (typically a mmaped file or a .rodata
+  // section) and must guarantee that it is indefinitely lived.
+  std::vector<ProtoExtensionDescriptor> extension_descriptors;
 };
 
 // The API for the Relay port of the Service. Subclassed by the

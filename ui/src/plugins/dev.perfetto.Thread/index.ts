@@ -12,15 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import {Trace} from '../../public/trace';
-import {PerfettoPlugin} from '../../public/plugin';
-import {
+import type {Trace} from '../../public/trace';
+import type {PerfettoPlugin} from '../../public/plugin';
+import type {
   ProcessDesc,
   ThreadDesc,
   ThreadMap,
 } from '../dev.perfetto.Thread/threads';
-import {NUM, NUM_NULL, STR, STR_NULL} from '../../trace_processor/query_result';
-import {assertExists} from '../../base/logging';
+import {
+  LONG,
+  LONG_NULL,
+  NUM,
+  STR,
+  STR_NULL,
+} from '../../trace_processor/query_result';
+import {assertExists} from '../../base/assert';
 
 async function listThreads(trace: Trace) {
   const query = `
@@ -40,8 +46,8 @@ async function listThreads(trace: Trace) {
   const threads = new Map<number, ThreadDesc>();
   const it = result.iter({
     utid: NUM,
-    tid: NUM,
-    pid: NUM_NULL,
+    tid: LONG,
+    pid: LONG_NULL,
     threadName: STR,
     procName: STR_NULL,
     cmdline: STR_NULL,
@@ -74,7 +80,7 @@ async function listProcesses(trace: Trace) {
   const processMap = new Map<number, ProcessDesc>();
   const it = result.iter({
     upid: NUM,
-    pid: NUM,
+    pid: LONG,
     procName: STR_NULL,
     cmdline: STR_NULL,
   });

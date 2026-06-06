@@ -12,14 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import './styles.scss';
 import m from 'mithril';
-import {Trace} from '../../public/trace';
-import {PerfettoPlugin} from '../../public/plugin';
+import type {Trace} from '../../public/trace';
+import type {PerfettoPlugin} from '../../public/plugin';
 import {Time, TimeSpan} from '../../base/time';
 import {redrawModal, showModal} from '../../widgets/modal';
-import {assertExists} from '../../base/logging';
+import {assertExists} from '../../base/assert';
 import {Button, ButtonBar, ButtonVariant} from '../../widgets/button';
 import {Intent} from '../../widgets/common';
+import {HighPrecisionTimeSpan} from '../../base/high_precision_time_span';
 
 const PLUGIN_ID = 'dev.perfetto.TimelineSync';
 const DEFAULT_BROADCAST_CHANNEL = `${PLUGIN_ID}#broadcastChannel`;
@@ -68,17 +70,17 @@ export default class implements PerfettoPlugin {
 
   async onTraceLoad(ctx: Trace) {
     ctx.commands.registerCommand({
-      id: `dev.perfetto.SplitScreen#enableTimelineSync`,
+      id: `dev.perfetto.EnableTimelineSync`,
       name: 'Enable timeline sync with other Perfetto UI tabs',
       callback: () => this.showTimelineSyncDialog(),
     });
     ctx.commands.registerCommand({
-      id: `dev.perfetto.SplitScreen#disableTimelineSync`,
+      id: `dev.perfetto.DisableTimelineSync`,
       name: 'Disable timeline sync',
       callback: () => this.disableTimelineSync(this._sessionId),
     });
     ctx.commands.registerCommand({
-      id: `dev.perfetto.SplitScreen#toggleTimelineSync`,
+      id: `dev.perfetto.ToggleTimelineSync`,
       name: 'Toggle timeline sync with other PerfettoUI tabs',
       callback: () => this.toggleTimelineSync(),
       defaultHotkey: 'Mod+Alt+S',
@@ -350,9 +352,11 @@ export default class implements PerfettoPlugin {
     if (!this.getCurrentViewportBounds().equals(remappedViewport)) {
       this._lastReceivedUpdateMillis = Date.now();
       this._lastViewportBounds = remappedViewport;
-      this._ctx?.timeline.setViewportTime(
-        remappedViewport.start,
-        remappedViewport.end,
+      this._ctx?.timeline.setVisibleWindow(
+        HighPrecisionTimeSpan.fromTime(
+          remappedViewport.start,
+          remappedViewport.end,
+        ),
       );
     }
   }

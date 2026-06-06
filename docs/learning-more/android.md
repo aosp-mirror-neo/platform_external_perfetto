@@ -6,9 +6,9 @@ concepts introduced in the
 
 Before you continue, you should be familiar with the basics of recording a
 system trace using either the
-[Perfetto UI](/docs/getting-started/system-tracing.md#android-perfetto-ui) or
+[Perfetto UI](/docs/getting-started/system-tracing.md#recording-your-first-system-trace) or
 the
-[`record_android_trace`](/docs/getting-started/system-tracing.md#android-command-line)
+[`record_android_trace`](/docs/getting-started/system-tracing.md#recording-your-first-system-trace)
 script.
 
 This guide covers the lower-level details that these tools abstract away,
@@ -34,7 +34,7 @@ adb shell setprop persist.traced.enable 1
 
 NOTE: If you are using a version of Android older than 9 (P), the on-device
 tools will not work. You must use the
-[`record_android_trace`](/docs/getting-started/system-tracing.md#android-command-line)
+[`record_android_trace`](/docs/getting-started/system-tracing.md#recording-your-first-system-trace)
 script.
 
 ## Recording using the on-device /system/bin/perfetto command
@@ -184,6 +184,10 @@ You should use an exclusive session in the following scenarios:
 * For sensitive performance measurements where you need to minimize interference from other concurrent tracing activities.
 * When using data sources with high overhead, such as `function_graph` in ftrace, to ensure their behavior is not affected by other sessions.
 * When configuring parameters that apply globally and are not multiplexed, like the ftrace buffer size (`buffer_size_kb`), which is only configured by the first active session.
+* When using specific ftrace features that modify global kernel state. As of Perfetto v52 (Android 25Q3+), these include:
+    *   `tids_to_trace`: Filters ftrace events by specific Thread IDs (TIDs).
+    *   `tracefs_options`: Control the tracers or the trace output via tracefs/trace_options
+    *   `tracing_cpumask`: Restricts tracing to a specific set of CPUs.
 
 ### Behavior
 

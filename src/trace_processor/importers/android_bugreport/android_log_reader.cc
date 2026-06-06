@@ -37,6 +37,7 @@
 #include "src/trace_processor/importers/android_bugreport/android_log_event_parser.h"
 #include "src/trace_processor/importers/common/clock_converter.h"
 #include "src/trace_processor/importers/common/clock_tracker.h"
+#include "src/trace_processor/importers/common/stats_tracker.h"
 #include "src/trace_processor/sorter/trace_sorter.h"
 #include "src/trace_processor/storage/stats.h"
 #include "src/trace_processor/types/trace_processor_context.h"
@@ -135,7 +136,7 @@ AndroidLogReader::AndroidLogReader(
     bool wait_for_tz)
     : context_(context),
       stream_(std::move(stream)),
-      year_(year),
+      default_year_(year),
       wait_for_tz_(wait_for_tz) {}
 
 AndroidLogReader::~AndroidLogReader() = default;
@@ -145,7 +146,8 @@ base::Status AndroidLogReader::ParseLine(base::StringView line) {
       (line.at(0) == '-' && line.at(1) == '-' && line.at(2) == '-')) {
     // These are markers like "--------- switch to radio" which we ignore.
     // The smallest valid logcat line has around 30 chars, as follows:
-    // "06-24 23:10:00.123  1 1 D : ..."
+    // "06-24 23:10:00.123  1 1 D : ..." or "2023-06-24 23:10:00.123  1 1 D :
+    // ..."
     return base::OkStatus();
   }
 
@@ -154,17 +156,36 @@ base::Status AndroidLogReader::ParseLine(base::StringView line) {
     if (!format_.has_value()) {
       PERFETTO_DLOG("Could not detect logcat format for: |%s|",
                     line.ToStdString().c_str());
-      context_->storage->IncrementStats(stats::android_log_format_invalid);
+      context_->stats_tracker->IncrementStats(
+          stats::android_log_format_invalid);
       return base::OkStatus();
     }
   }
 
   base::StringView it = line;
-  // 06-24 16:24:23.441532 23153 23153 I wm_on_stop_called: message ...
-  // 07-28 14:25:13.506  root     0     0 I x86/fpu : Supporting XSAVE feature
-  // 0x002: 'SSE registers'
-  std::optional<int> month = ReadNumAndAdvance(&it, '-');
-  std::optional<int> day = ReadNumAndAdvance(&it, ' ');
+  // Try to parse YYYY-MM-DD format first, then fall back to MM-DD format
+  // YYYY-MM-DD: 2023-06-24 16:24:23.441532 23153 23153 I wm_on_stop_called:
+  // message ... MM-DD:      06-24 16:24:23.441532 23153 23153 I
+  // wm_on_stop_called: message ... MM-DD:      07-28 14:25:13.506  root     0
+  // 0 I x86/fpu : Supporting XSAVE feature
+
+  std::optional<int> year;
+  std::optional<int> month;
+  std::optional<int> day;
+
+  // Read first number - could be year (YYYY-MM-DD) or month (MM-DD)
+  std::optional<int> year_or_month = ReadNumAndAdvance(&it, '-');
+  if (year_or_month && *year_or_month >= 1969) {
+    // Treat as year in YYYY-MM-DD format
+    year = year_or_month;
+    month = ReadNumAndAdvance(&it, '-');
+    day = ReadNumAndAdvance(&it, ' ');
+  } else {
+    // Treat as month in MM-DD format
+    month = year_or_month;
+    day = ReadNumAndAdvance(&it, ' ');
+  }
+
   std::optional<int> hour = ReadNumAndAdvance(&it, ':');
   std::optional<int> minute = ReadNumAndAdvance(&it, ':');
   std::optional<int> sec = ReadNumAndAdvance(&it, '.');
@@ -177,12 +198,12 @@ base::Status AndroidLogReader::ParseLine(base::StringView line) {
   std::optional<int> tid = ReadNumAndAdvance(&it, ' ');
 
   if (!month || !day || !hour || !minute || !sec || !ns || !pid || !tid) {
-    context_->storage->IncrementStats(stats::android_log_num_failed);
+    context_->stats_tracker->IncrementStats(stats::android_log_num_failed);
     return base::OkStatus();
   }
 
   if (it.size() < 4 || it.at(1) != ' ') {
-    context_->storage->IncrementStats(stats::android_log_num_failed);
+    context_->stats_tracker->IncrementStats(stats::android_log_num_failed);
     return base::OkStatus();
   }
 
@@ -220,7 +241,9 @@ base::Status AndroidLogReader::ParseLine(base::StringView line) {
 
   base::StringView msg = it;  // The rest is the log message.
 
-  int64_t secs = base::MkTime(year_, *month, *day, *hour, *minute, *sec);
+  // Use parsed year if available, otherwise fall back to guessed year
+  int final_year = year.has_value() ? *year : default_year_;
+  int64_t secs = base::MkTime(final_year, *month, *day, *hour, *minute, *sec);
   std::chrono::nanoseconds event_ts((secs * 1000000000ll) + *ns);
 
   AndroidLogEvent event;
@@ -251,10 +274,11 @@ base::Status AndroidLogReader::SendToSorter(std::chrono::nanoseconds event_ts,
                                             AndroidLogEvent event) {
   int64_t ts =
       event_ts.count() - context_->clock_tracker->timezone_offset().value_or(0);
-  ASSIGN_OR_RETURN(int64_t trace_ts,
-                   context_->clock_tracker->ToTraceTime(
-                       protos::pbzero::ClockSnapshot::Clock::REALTIME, ts));
-  stream_->Push(trace_ts, event);
+  std::optional<int64_t> trace_ts = context_->clock_tracker->ToTraceTime(
+      ClockId::Machine(protos::pbzero::ClockSnapshot::Clock::REALTIME), ts);
+  if (trace_ts) {
+    stream_->Push(*trace_ts, event);
+  }
   return base::OkStatus();
 }
 

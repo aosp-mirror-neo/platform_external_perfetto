@@ -13,30 +13,44 @@
 // limitations under the License.
 
 import m from 'mithril';
-import {assertExists, assertTrue} from '../base/logging';
+import {assertExists, assertTrue} from '../base/assert';
 import {Registry} from '../base/registry';
-import {PageHandler} from '../public/page';
+import type {PageHandler, PageManager} from '../public/page';
+import type {Analytics} from '../public/analytics';
 import {Router} from './router';
 import {Gate} from '../base/mithril_utils';
 
-export class PageManagerImpl {
+export class PageManagerImpl implements PageManager {
   private readonly registry = new Registry<PageHandler>((x) => x.route);
   private readonly previousPages = new Map<
     string,
     {page: string; subpage: string}
   >();
+  // Track the current page for analytics - log when it changes
+  private currentPage: string | undefined;
+  private readonly analytics: Analytics;
+
+  constructor(analytics: Analytics) {
+    this.analytics = analytics;
+  }
 
   registerPage(pageHandler: PageHandler): Disposable {
     assertTrue(/^\/\w*$/.exec(pageHandler.route) !== null);
     // The pluginId is injected by the proxy in AppImpl / TraceImpl. If this is
     // undefined somebody (tests) managed to call this method without proxy.
-    assertExists(pageHandler.pluginId);
     return this.registry.register(pageHandler);
   }
 
   // Called by index.ts upon the main frame redraw callback.
   renderPageForCurrentRoute(): m.Children {
     const route = Router.parseFragment(location.hash);
+
+    // Log page changes to analytics
+    if (this.currentPage !== route.page) {
+      this.currentPage = route.page;
+      setTimeout(() => this.analytics.logEvent('User Actions', route.page), 0);
+    }
+
     this.previousPages.set(route.page, {
       page: route.page,
       subpage: route.subpage,
@@ -46,7 +60,7 @@ export class PageManagerImpl {
     // avoid calling their view functions. This makes sure DOM state such as
     // scrolling position is retained between page flips, which can be handy
     // when quickly switching between pages that have long scrolling content
-    // such as the viewer page.
+    // such as the timeline page.
     return Array.from(this.previousPages.entries())
       .map(([key, {page, subpage}]) => {
         const maybeRenderedPage = this.renderPageForRoute(page, subpage);

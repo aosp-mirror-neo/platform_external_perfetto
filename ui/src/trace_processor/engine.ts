@@ -13,18 +13,18 @@
 // limitations under the License.
 
 import protos from '../protos';
-import {defer, Deferred} from '../base/deferred';
-import {assertExists, assertTrue, assertUnreachable} from '../base/logging';
+import {defer, type Deferred} from '../base/deferred';
+import {assertExists, assertTrue, assertUnreachable} from '../base/assert';
 import {ProtoRingBuffer} from './proto_ring_buffer';
 import {
   createQueryResult,
   QueryError,
-  QueryResult,
-  WritableQueryResult,
+  type QueryResult,
+  type WritableQueryResult,
 } from './query_result';
 import TPM = protos.TraceProcessorRpc.TraceProcessorMethod;
 import {exists} from '../base/utils';
-import {errResult, okResult, Result} from '../base/result';
+import {errResult, okResult, type Result} from '../base/result';
 
 export type EngineMode = 'WASM' | 'HTTP_RPC';
 export type NewEngineMode = 'USE_HTTP_RPC_IF_AVAILABLE' | 'FORCE_BUILTIN_WASM';
@@ -44,15 +44,18 @@ export interface TraceProcessorConfig {
   ingestFtraceInRawTable: boolean;
   analyzeTraceProtoContent: boolean;
   ftraceDropUntilAllCpusValid: boolean;
+  extraParsingDescriptors?: ReadonlyArray<Uint8Array>;
+  forceFullSort: boolean;
 }
 
-const QUERY_LOG_BUFFER_SIZE = 100;
+const QUERY_LOG_BUFFER_SIZE = 1024;
 
-interface QueryLog {
+export interface QueryLog {
+  readonly id: number;
   readonly tag?: string;
   readonly query: string;
   readonly startTime: number;
-  readonly endTime?: number;
+  readonly elapsedTimeMs?: number;
   readonly success?: boolean;
 }
 
@@ -61,10 +64,13 @@ export interface Engine {
   readonly engineId: string;
 
   /**
-   * A list of the most recent queries along with their start times, end times
-   * and success status (if completed).
+   * A list of the most recent queries along with their start times, elapsed
+   * times and success status (if completed).
    */
   readonly queryLog: ReadonlyArray<QueryLog>;
+
+  /** Clear the query log. In-flight queries are removed too. */
+  clearQueryLog(): void;
 
   /**
    * Execute a query against the database, returning a promise that resolves
@@ -75,9 +81,8 @@ export interface Engine {
    * The promise will be rejected if the query fails.
    *
    * @param sql The query to execute.
-   * @param tag An optional tag used to trace the origin of the query.
    */
-  query(sql: string, tag?: string): Promise<QueryResult>;
+  query(sql: string): Promise<QueryResult>;
 
   /**
    * Execute a query against the database, returning a promise that resolves
@@ -89,9 +94,8 @@ export interface Engine {
    * received.
    *
    * @param sql The query to execute.
-   * @param tag An optional tag used to trace the origin of the query.
    */
-  tryQuery(sql: string, tag?: string): Promise<Result<QueryResult>>;
+  tryQuery(sql: string): Promise<Result<QueryResult>>;
 
   /**
    * Execute one or more metric and get the result.
@@ -114,9 +118,25 @@ export interface Engine {
   enableMetatrace(categories?: protos.MetatraceCategories): void;
   stopAndGetMetatrace(): Promise<protos.DisableAndReadMetatraceResult>;
 
-  analyzeStructuredQuery(
-    structuredQueries: protos.PerfettoSqlStructuredQuery[],
-  ): Promise<protos.AnalyzeStructuredQueryResult>;
+  // Summarizer API for Data Explorer.
+  // Creates a summarizer with the given ID. Returns error if ID already exists.
+  createSummarizer(
+    summarizerId: string,
+  ): Promise<protos.CreateSummarizerResult>;
+
+  updateSummarizerSpec(
+    summarizerId: string,
+    spec: protos.TraceSummarySpec,
+  ): Promise<protos.UpdateSummarizerSpecResult>;
+
+  querySummarizer(
+    summarizerId: string,
+    queryId: string,
+  ): Promise<protos.QuerySummarizerResult>;
+
+  destroySummarizer(
+    summarizerId: string,
+  ): Promise<protos.DestroySummarizerResult>;
 
   getProxy(tag: string): EngineProxy;
   readonly numRequestsPending: number;
@@ -148,14 +168,22 @@ export abstract class EngineBase implements Engine, Disposable {
   private pendingComputeMetrics = new Array<Deferred<string | Uint8Array>>();
   private pendingReadMetatrace?: Deferred<protos.DisableAndReadMetatraceResult>;
   private pendingRegisterSqlPackage?: Deferred<void>;
-  private pendingAnalyzeStructuredQueries?: Deferred<protos.AnalyzeStructuredQueryResult>;
   private pendingTraceSummary?: Deferred<protos.TraceSummaryResult>;
+  private pendingCreateSummarizer?: Deferred<protos.CreateSummarizerResult>;
+  private pendingUpdateSummarizerSpec?: Deferred<protos.UpdateSummarizerSpecResult>;
+  private pendingQuerySummarizer?: Deferred<protos.QuerySummarizerResult>;
+  private pendingDestroySummarizer?: Deferred<protos.DestroySummarizerResult>;
   private _numRequestsPending = 0;
   private _failed: string | undefined = undefined;
   private _queryLog: Array<QueryLog> = [];
+  private _nextQueryLogId = 0;
 
   get queryLog(): ReadonlyArray<QueryLog> {
     return this._queryLog;
+  }
+
+  clearQueryLog(): void {
+    this._queryLog = [];
   }
 
   // TraceController sets this to raf.scheduleFullRedraw().
@@ -309,6 +337,7 @@ export abstract class EngineBase implements Engine, Disposable {
         } else {
           res.resolve();
         }
+        this.pendingRegisterSqlPackage = undefined;
         break;
       case TPM.TPM_SUMMARIZE_TRACE:
         const summaryRes = assertExists(
@@ -317,13 +346,37 @@ export abstract class EngineBase implements Engine, Disposable {
         assertExists(this.pendingTraceSummary).resolve(summaryRes);
         this.pendingTraceSummary = undefined;
         break;
-      case TPM.TPM_ANALYZE_STRUCTURED_QUERY:
-        const analyzeRes = assertExists(
-          rpc.analyzeStructuredQueryResult,
-        ) as {} as protos.AnalyzeStructuredQueryResult;
-        const x = assertExists(this.pendingAnalyzeStructuredQueries);
-        x.resolve(analyzeRes);
-        this.pendingAnalyzeStructuredQueries = undefined;
+      case TPM.TPM_CREATE_SUMMARIZER:
+        const createSummarizerRes = assertExists(
+          rpc.createSummarizerResult,
+        ) as protos.CreateSummarizerResult;
+        assertExists(this.pendingCreateSummarizer).resolve(createSummarizerRes);
+        this.pendingCreateSummarizer = undefined;
+        break;
+      case TPM.TPM_UPDATE_SUMMARIZER_SPEC:
+        const updateSummarizerSpecRes = assertExists(
+          rpc.updateSummarizerSpecResult,
+        ) as protos.UpdateSummarizerSpecResult;
+        assertExists(this.pendingUpdateSummarizerSpec).resolve(
+          updateSummarizerSpecRes,
+        );
+        this.pendingUpdateSummarizerSpec = undefined;
+        break;
+      case TPM.TPM_QUERY_SUMMARIZER:
+        const querySummarizerRes = assertExists(
+          rpc.querySummarizerResult,
+        ) as protos.QuerySummarizerResult;
+        assertExists(this.pendingQuerySummarizer).resolve(querySummarizerRes);
+        this.pendingQuerySummarizer = undefined;
+        break;
+      case TPM.TPM_DESTROY_SUMMARIZER:
+        const destroySummarizerRes = assertExists(
+          rpc.destroySummarizerResult,
+        ) as protos.DestroySummarizerResult;
+        assertExists(this.pendingDestroySummarizer).resolve(
+          destroySummarizerRes,
+        );
+        this.pendingDestroySummarizer = undefined;
         break;
       case TPM.TPM_ENABLE_METATRACE:
         // We don't have any pending promises for this request so just
@@ -380,6 +433,8 @@ export abstract class EngineBase implements Engine, Disposable {
     ingestFtraceInRawTable,
     analyzeTraceProtoContent,
     ftraceDropUntilAllCpusValid,
+    extraParsingDescriptors,
+    forceFullSort,
   }: TraceProcessorConfig): Promise<void> {
     const asyncRes = defer<void>();
     this.pendingResetTraceProcessors.push(asyncRes);
@@ -394,9 +449,17 @@ export abstract class EngineBase implements Engine, Disposable {
     args.ingestFtraceInRawTable = ingestFtraceInRawTable;
     args.analyzeTraceProtoContent = analyzeTraceProtoContent;
     args.ftraceDropUntilAllCpusValid = ftraceDropUntilAllCpusValid;
+    args.sortingMode = forceFullSort
+      ? protos.ResetTraceProcessorArgs.SortingMode.FORCE_FULL_SORT
+      : protos.ResetTraceProcessorArgs.SortingMode.DEFAULT_HEURISTICS;
     args.parsingMode = tokenizeOnly
       ? protos.ResetTraceProcessorArgs.ParsingMode.TOKENIZE_ONLY
       : protos.ResetTraceProcessorArgs.ParsingMode.DEFAULT;
+    // If extraParsingDescriptors is defined, create a mutable copy for the
+    // protobuf object; otherwise, pass an empty array.
+    args.extraParsingDescriptors = extraParsingDescriptors
+      ? [...extraParsingDescriptors]
+      : [];
     this.rpcSendRequest(rpc);
     return asyncRes;
   }
@@ -503,34 +566,32 @@ export abstract class EngineBase implements Engine, Disposable {
   //
   // Optional |tag| (usually a component name) can be provided to allow
   // attributing trace processor workload to different UI components.
-  private streamingQuery(
-    sqlQuery: string,
-    tag?: string,
-  ): Promise<QueryResult> & QueryResult {
+  // NOTE: the only reason why this is public is so that Winscope (which uses a
+  // fork of our codebase) can invoke this directly. See commit msg of #3051.
+  streamingQuery(result: WritableQueryResult, sqlQuery: string, tag?: string) {
     const rpc = protos.TraceProcessorRpc.create();
     rpc.request = TPM.TPM_QUERY_STREAMING;
     rpc.queryArgs = new protos.QueryArgs();
     rpc.queryArgs.sqlQuery = sqlQuery;
-    if (tag) {
-      rpc.queryArgs.tag = tag;
-    }
-    const result = createQueryResult({
-      query: sqlQuery,
-    });
+    rpc.queryArgs.tag = tag;
     this.pendingQueries.push(result);
     this.rpcSendRequest(rpc);
-    return result;
   }
 
   private logQueryStart(
     query: string,
     tag?: string,
   ): {
-    endTime?: number;
+    elapsedTimeMs?: number;
     success?: boolean;
   } {
     const startTime = performance.now();
-    const queryLog: QueryLog = {query, tag, startTime};
+    const queryLog: QueryLog = {
+      id: this._nextQueryLogId++,
+      query,
+      tag,
+      startTime,
+    };
     this._queryLog.push(queryLog);
     if (this._queryLog.length > QUERY_LOG_BUFFER_SIZE) {
       this._queryLog.shift();
@@ -543,11 +604,14 @@ export abstract class EngineBase implements Engine, Disposable {
   // Note: This function is less flexible than .execute() as it only returns a
   // promise which must be unwrapped before the QueryResult may be accessed.
   async query(sqlQuery: string, tag?: string): Promise<QueryResult> {
-    const queryLog = this.logQueryStart(sqlQuery);
+    const queryLog = this.logQueryStart(sqlQuery, tag);
     try {
-      const result = await this.streamingQuery(sqlQuery, tag);
+      const result = createQueryResult({query: sqlQuery, tag});
+      this.streamingQuery(result, sqlQuery, tag);
+      const resolvedResult = await result;
       queryLog.success = true;
-      return result;
+      queryLog.elapsedTimeMs = resolvedResult.elapsedTimeMs();
+      return resolvedResult;
     } catch (e) {
       // Replace the error's stack trace with the one from here
       // Note: It seems only V8 can trace the stack up the promise chain, so its
@@ -557,8 +621,6 @@ export abstract class EngineBase implements Engine, Disposable {
       captureStackTrace(e);
       queryLog.success = false;
       throw e;
-    } finally {
-      queryLog.endTime = performance.now();
     }
   }
 
@@ -602,7 +664,7 @@ export abstract class EngineBase implements Engine, Disposable {
 
   registerSqlPackages(pkg: {
     name: string;
-    modules: {name: string; sql: string}[];
+    modules: ReadonlyArray<{name: string; sql: string}>;
   }): Promise<void> {
     if (this.pendingRegisterSqlPackage) {
       return Promise.reject(new Error('Already registering SQL package'));
@@ -615,26 +677,80 @@ export abstract class EngineBase implements Engine, Disposable {
     const args = (rpc.registerSqlPackageArgs =
       new protos.RegisterSqlPackageArgs());
     args.packageName = pkg.name;
-    args.modules = pkg.modules;
+    args.modules = [...pkg.modules];
     args.allowOverride = true;
     this.pendingRegisterSqlPackage = result;
     this.rpcSendRequest(rpc);
     return result;
   }
 
-  analyzeStructuredQuery(
-    structuredQueries: protos.PerfettoSqlStructuredQuery[],
-  ): Promise<protos.AnalyzeStructuredQueryResult> {
-    if (this.pendingAnalyzeStructuredQueries) {
-      return Promise.reject(new Error('Already analyzing structured queries'));
+  createSummarizer(
+    summarizerId: string,
+  ): Promise<protos.CreateSummarizerResult> {
+    if (this.pendingCreateSummarizer) {
+      return Promise.reject(new Error('Already creating summarizer'));
     }
-    const result = defer<protos.AnalyzeStructuredQueryResult>();
+    const result = defer<protos.CreateSummarizerResult>();
     const rpc = protos.TraceProcessorRpc.create();
-    rpc.request = TPM.TPM_ANALYZE_STRUCTURED_QUERY;
-    const args = (rpc.analyzeStructuredQueryArgs =
-      new protos.AnalyzeStructuredQueryArgs());
-    args.queries = structuredQueries;
-    this.pendingAnalyzeStructuredQueries = result;
+    rpc.request = TPM.TPM_CREATE_SUMMARIZER;
+    rpc.createSummarizerArgs = new protos.CreateSummarizerArgs({
+      summarizerId,
+    });
+    this.pendingCreateSummarizer = result;
+    this.rpcSendRequest(rpc);
+    return result;
+  }
+
+  updateSummarizerSpec(
+    summarizerId: string,
+    spec: protos.TraceSummarySpec,
+  ): Promise<protos.UpdateSummarizerSpecResult> {
+    if (this.pendingUpdateSummarizerSpec) {
+      return Promise.reject(new Error('Already updating summarizer spec'));
+    }
+    const result = defer<protos.UpdateSummarizerSpecResult>();
+    const rpc = protos.TraceProcessorRpc.create();
+    rpc.request = TPM.TPM_UPDATE_SUMMARIZER_SPEC;
+    const args = (rpc.updateSummarizerSpecArgs =
+      new protos.UpdateSummarizerSpecArgs());
+    args.summarizerId = summarizerId;
+    args.spec = spec;
+    this.pendingUpdateSummarizerSpec = result;
+    this.rpcSendRequest(rpc);
+    return result;
+  }
+
+  querySummarizer(
+    summarizerId: string,
+    queryId: string,
+  ): Promise<protos.QuerySummarizerResult> {
+    if (this.pendingQuerySummarizer) {
+      return Promise.reject(new Error('Already querying summarizer'));
+    }
+    const result = defer<protos.QuerySummarizerResult>();
+    const rpc = protos.TraceProcessorRpc.create();
+    rpc.request = TPM.TPM_QUERY_SUMMARIZER;
+    const args = (rpc.querySummarizerArgs = new protos.QuerySummarizerArgs());
+    args.summarizerId = summarizerId;
+    args.queryId = queryId;
+    this.pendingQuerySummarizer = result;
+    this.rpcSendRequest(rpc);
+    return result;
+  }
+
+  destroySummarizer(
+    summarizerId: string,
+  ): Promise<protos.DestroySummarizerResult> {
+    if (this.pendingDestroySummarizer) {
+      return Promise.reject(new Error('Already destroying summarizer'));
+    }
+    const result = defer<protos.DestroySummarizerResult>();
+    const rpc = protos.TraceProcessorRpc.create();
+    rpc.request = TPM.TPM_DESTROY_SUMMARIZER;
+    const args = (rpc.destroySummarizerArgs =
+      new protos.DestroySummarizerArgs());
+    args.summarizerId = summarizerId;
+    this.pendingDestroySummarizer = result;
     this.rpcSendRequest(rpc);
     return result;
   }
@@ -679,11 +795,15 @@ export abstract class EngineBase implements Engine, Disposable {
 // Lightweight engine proxy which annotates all queries with a tag
 export class EngineProxy implements Engine, Disposable {
   private engine: EngineBase;
-  private tag: string;
   private disposed = false;
+  private tag: string;
 
   get queryLog() {
     return this.engine.queryLog;
+  }
+
+  clearQueryLog(): void {
+    this.engine.clearQueryLog();
   }
 
   constructor(engine: EngineBase, tag: string) {
@@ -691,21 +811,21 @@ export class EngineProxy implements Engine, Disposable {
     this.tag = tag;
   }
 
-  async query(query: string, tag?: string): Promise<QueryResult> {
+  async query(query: string): Promise<QueryResult> {
     if (this.disposed) {
       // If we are disposed (the trace was closed), return an empty QueryResult
       // that will never see any data or EOF. We can't do otherwise or it will
       // cause crashes to code calling firstRow() and expecting data.
-      return createQueryResult({query});
+      return createQueryResult({query, tag: this.tag});
     }
-    return await this.engine.query(query, tag);
+    return await this.engine.query(query, this.tag);
   }
 
-  async tryQuery(query: string, tag?: string): Promise<Result<QueryResult>> {
+  async tryQuery(query: string): Promise<Result<QueryResult>> {
     if (this.disposed) {
       return errResult(`EngineProxy ${this.tag} was disposed`);
     }
-    return await this.engine.tryQuery(query, tag);
+    return await this.engine.tryQuery(query);
   }
 
   async computeMetric(
@@ -740,10 +860,30 @@ export class EngineProxy implements Engine, Disposable {
     return this.engine.stopAndGetMetatrace();
   }
 
-  analyzeStructuredQuery(
-    structuredQueries: protos.PerfettoSqlStructuredQuery[],
-  ): Promise<protos.AnalyzeStructuredQueryResult> {
-    return this.engine.analyzeStructuredQuery(structuredQueries);
+  createSummarizer(
+    summarizerId: string,
+  ): Promise<protos.CreateSummarizerResult> {
+    return this.engine.createSummarizer(summarizerId);
+  }
+
+  updateSummarizerSpec(
+    summarizerId: string,
+    spec: protos.TraceSummarySpec,
+  ): Promise<protos.UpdateSummarizerSpecResult> {
+    return this.engine.updateSummarizerSpec(summarizerId, spec);
+  }
+
+  querySummarizer(
+    summarizerId: string,
+    queryId: string,
+  ): Promise<protos.QuerySummarizerResult> {
+    return this.engine.querySummarizer(summarizerId, queryId);
+  }
+
+  destroySummarizer(
+    summarizerId: string,
+  ): Promise<protos.DestroySummarizerResult> {
+    return this.engine.destroySummarizer(summarizerId);
   }
 
   get engineId(): string {

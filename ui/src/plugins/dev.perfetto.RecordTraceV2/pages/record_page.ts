@@ -13,23 +13,27 @@
 // limitations under the License.
 
 import m from 'mithril';
-import {RecordingManager} from '../recording_manager';
+import type {RecordingManager} from '../recording_manager';
 import {Icon} from '../../../widgets/icon';
-import {RecordSubpage, supportsPlatform} from '../config/config_interfaces';
+import {
+  type RecordSubpage,
+  supportsPlatform,
+} from '../config/config_interfaces';
 import {Probe} from './probe_renderer';
 import {Button} from '../../../widgets/button';
 import {classNames} from '../../../base/classnames';
 import {showModal} from '../../../widgets/modal';
 import {BUCKET_NAME} from '../../../base/gcs_uploader';
-import {RecordingTarget} from '../interfaces/recording_target';
+import type {RecordingTarget} from '../interfaces/recording_target';
 import {exists} from '../../../base/utils';
-import {SHARE_SUBPAGE, shareRecordConfig} from '../config/config_sharing';
-import {App} from '../../../public/app';
+import {SHARE_SUBPAGE} from '../config/config_sharing';
+import type {App} from '../../../public/app';
 import {Callout} from '../../../widgets/callout';
 import {Intent} from '../../../widgets/common';
 import {Icons} from '../../../base/semantic_icons';
 import {Stack} from '../../../widgets/stack';
 import {Anchor} from '../../../widgets/anchor';
+import {TARGET_PLATFORMS} from '../interfaces/target_platform';
 
 export interface RecordPageAttrs {
   readonly app: App;
@@ -127,34 +131,84 @@ export class RecordPageV2 implements m.ClassComponent<RecordPageAttrs> {
   private renderSubpage(page: RecordSubpage): m.Children {
     switch (page.kind) {
       case 'PROBES_PAGE':
-        return page.probes
-          .filter((p) => supportsPlatform(p, this.recMgr.currentPlatform))
-          .map((probe) => m(Probe, {cfgMgr: this.recMgr.recordConfig, probe}));
+        return [
+          this.recMgr.hasCustomTraceConfig &&
+            m(
+              Callout,
+              {intent: Intent.Primary, icon: 'upload_file'},
+              'Using imported custom config. Changes to probe settings ' +
+                'below will not take effect.',
+            ),
+          ...page.probes
+            .filter((p) => supportsPlatform(p, this.recMgr.currentPlatform))
+            .map((probe) =>
+              m(Probe, {cfgMgr: this.recMgr.recordConfig, probe}),
+            ),
+        ];
       case 'GLOBAL_PAGE':
       case 'SESSION_PAGE':
         return page.render();
     }
   }
 
+  private static readonly PROBE_ORDER: {[key: string]: number} = {
+    cpu: 10,
+    gpu: 20,
+    power: 30,
+    memory: 40,
+    android: 50,
+    network: 60,
+    chrome: 70,
+    stack_sampling: 80,
+    perfetto_sdk: 90,
+    advanced: 200,
+  };
+
+  private getSortedProbes(pages: RecordSubpage[]): RecordSubpage[] {
+    const probes = pages.filter((p) => p.kind === 'PROBES_PAGE');
+
+    const probesWithMeta = probes.map((probe) => {
+      const availProbes =
+        probe.kind === 'PROBES_PAGE'
+          ? probe.probes.filter((p) =>
+              supportsPlatform(p, this.recMgr.currentPlatform),
+            ).length
+          : 0;
+
+      return {
+        probe,
+        disabled: availProbes === 0,
+        order: RecordPageV2.PROBE_ORDER[probe.id] ?? 100,
+      };
+    });
+
+    return probesWithMeta
+      .sort((a, b) =>
+        a.disabled !== b.disabled ? (a.disabled ? 1 : -1) : a.order - b.order,
+      )
+      .map(({probe}) => probe);
+  }
+
   private renderMenu() {
-    const pages = Array.from(this.recMgr.pages.values());
+    const pages = this.recMgr.pages;
     return m(
       '.pf-record-page__menu',
       m(RecordingCtl, {recMgr: this.recMgr}),
-      m(
-        'header',
-        'Record settings',
-        m(Button, {
-          icon: 'share',
-          title: 'Share current config',
-          onclick: () => shareRecordConfig(this.recMgr.serializeSession()),
-        }),
-      ),
+      m('header', 'Record'),
       m(
         'ul',
-        pages
-          .filter((p) => ['SESSION_PAGE', 'GLOBAL_PAGE'].includes(p.kind))
-          .map((rc) => this.renderMenuEntry(rc)),
+        this.renderMenuEntry(pages.get('target')), // Overview
+        this.renderMenuEntry(pages.get('cmdline')),
+      ),
+      m('header', 'Recording settings'),
+      m(
+        'ul',
+        {
+          className: this.recMgr.hasCustomTraceConfig
+            ? 'pf-probes-disabled'
+            : '',
+        },
+        this.renderMenuEntry(pages.get('config')),
       ),
       m(
         'header',
@@ -169,16 +223,28 @@ export class RecordPageV2 implements m.ClassComponent<RecordPageAttrs> {
           },
         }),
       ),
+      this.recMgr.hasCustomTraceConfig &&
+        m(
+          '.pf-custom-config-notice',
+          m(Icon, {icon: 'upload_file'}),
+          m('span', 'Imported config overrides probe settings'),
+        ),
       m(
         'ul',
-        pages
-          .filter((p) => p.kind === 'PROBES_PAGE')
-          .map((rc) => this.renderMenuEntry(rc)),
+        {
+          className: this.recMgr.hasCustomTraceConfig
+            ? 'pf-probes-disabled'
+            : '',
+        },
+        this.getSortedProbes(Array.from(pages.values())).map((rc) =>
+          this.renderMenuEntry(rc),
+        ),
       ),
     );
   }
 
-  private renderMenuEntry(rc: MenuEntry) {
+  private renderMenuEntry(rc: MenuEntry | undefined) {
+    if (!rc) return null;
     let enabledProbes = 0;
     let availProbes = 0;
     let probeCountTxt = '';
@@ -219,7 +285,7 @@ export class RecordPageV2 implements m.ClassComponent<RecordPageAttrs> {
       showModal({title: 'Restore error', content: res.error});
       return;
     }
-    this.recMgr.app.navigate('#!/record/cmdline');
+    this.recMgr.app.navigate('#!/record');
   }
 }
 
@@ -248,10 +314,11 @@ class RecordingCtl implements m.ClassComponent<RecCtlAttrs> {
       setTimeout(() => m.redraw(), 1000);
     }
     const eta: string | undefined = currentSession?.eta;
+    const platform = TARGET_PLATFORMS.find((p) => p.id === target?.platform);
     return m(
       '.record-ctl',
       m(Button, {
-        icon: 'cable',
+        icon: platform?.icon ?? 'cable',
         title: 'Click to select another target',
         onclick: () => this.recMgr.app.navigate('#!/record/target'),
       }),

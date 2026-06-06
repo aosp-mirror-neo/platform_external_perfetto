@@ -21,11 +21,11 @@ import {Section} from '../../widgets/section';
 import {SqlRef} from '../../widgets/sql_ref';
 import {Tree, TreeNode} from '../../widgets/tree';
 import {Intent} from '../../widgets/common';
-import {SchedSqlId} from '../../components/sql_utils/core_types';
+import type {SchedSqlId} from '../../components/sql_utils/core_types';
 import {
   getThreadState,
   getThreadStateFromConstraints,
-  ThreadState,
+  type ThreadState,
 } from '../../components/sql_utils/thread_state';
 import {DurationWidget} from '../../components/widgets/duration';
 import {Timestamp} from '../../components/widgets/timestamp';
@@ -37,8 +37,8 @@ import {
 import {ThreadStateRef} from '../../components/widgets/thread_state';
 import {CRITICAL_PATH_LITE_CMD} from '../../public/exposed_commands';
 import {goToSchedSlice} from '../../components/widgets/sched';
-import {TrackEventDetailsPanel} from '../../public/details_panel';
-import {Trace} from '../../public/trace';
+import type {TrackEventDetailsPanel} from '../../public/details_panel';
+import type {Trace} from '../../public/trace';
 import {formatDuration} from '../../components/time_utils';
 import {Stack} from '../../widgets/stack';
 
@@ -169,11 +169,11 @@ export class ThreadStateDetailsPanel implements TrackEventDetailsPanel {
       Tree,
       m(TreeNode, {
         left: 'Start time',
-        right: m(Timestamp, {ts: threadState.ts}),
+        right: m(Timestamp, {trace: this.trace, ts: threadState.ts}),
       }),
       m(TreeNode, {
         left: 'Duration',
-        right: m(DurationWidget, {dur: threadState.dur}),
+        right: m(DurationWidget, {trace: this.trace, dur: threadState.dur}),
       }),
       m(TreeNode, {
         left: 'State',
@@ -212,7 +212,7 @@ export class ThreadStateDetailsPanel implements TrackEventDetailsPanel {
     id: SchedSqlId | undefined,
   ): m.Children {
     if (!state) {
-      return null;
+      return '[Unknown]';
     }
     if (id === undefined || cpu === undefined) {
       return state;
@@ -222,7 +222,7 @@ export class ThreadStateDetailsPanel implements TrackEventDetailsPanel {
       {
         title: 'Go to CPU slice',
         icon: 'call_made',
-        onclick: () => goToSchedSlice(id),
+        onclick: () => goToSchedSlice(this.trace, id),
       },
       `${state} on CPU ${cpu}`,
     );
@@ -235,6 +235,7 @@ export class ThreadStateDetailsPanel implements TrackEventDetailsPanel {
     const startTs = this.threadState.ts;
     const renderRef = (state: ThreadState, name?: string) =>
       m(ThreadStateRef, {
+        trace: this.trace,
         id: state.id,
         name,
       });
@@ -288,6 +289,7 @@ export class ThreadStateDetailsPanel implements TrackEventDetailsPanel {
         related.wakee.map((state) =>
           m(TreeNode, {
             left: m(Timestamp, {
+              trace: this.trace,
               ts: state.ts,
               display: `+${formatDuration(this.trace, state.ts - startTs)}`,
             }),

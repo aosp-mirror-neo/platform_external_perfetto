@@ -24,6 +24,7 @@
 #include "src/trace_processor/importers/common/event_tracker.h"
 #include "src/trace_processor/importers/common/flow_tracker.h"
 #include "src/trace_processor/importers/common/global_args_tracker.h"
+#include "src/trace_processor/importers/common/machine_tracker.h"
 #include "src/trace_processor/importers/common/process_tracker.h"
 #include "src/trace_processor/importers/common/slice_tracker.h"
 #include "src/trace_processor/importers/common/slice_translation_table.h"
@@ -39,6 +40,8 @@ class BinderTrackerTest : public ::testing::Test {
  public:
   BinderTrackerTest() {
     context.storage.reset(new TraceStorage());
+    context.machine_tracker =
+        std::make_unique<MachineTracker>(&context, kDefaultMachineId);
     context.global_args_tracker.reset(
         new GlobalArgsTracker(context.storage.get()));
     context.args_translation_table.reset(
@@ -56,8 +59,8 @@ class BinderTrackerTest : public ::testing::Test {
     const auto& thread = context.storage->thread_table();
     const auto& track = context.storage->track_table();
     const auto& slice = context.storage->slice_table();
-    auto rr = track.FindById(slice[row].track_id());
-    return static_cast<uint32_t>(thread[*rr->utid()].tid());
+    auto rr = track[slice[row].track_id()];
+    return static_cast<uint32_t>(thread[*rr.utid()].tid());
   }
 
  protected:

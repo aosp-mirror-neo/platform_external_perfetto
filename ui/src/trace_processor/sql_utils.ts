@@ -12,11 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import {SortDirection} from '../base/comparison_utils';
+import type {SortDirection} from '../base/comparison_utils';
 import {isString} from '../base/object_utils';
 import {sqliteString} from '../base/string_utils';
-import {Engine} from './engine';
-import {SqlValue} from './query_result';
+import type {Engine} from './engine';
+import type {SqlValue} from './query_result';
 
 export interface OrderClause {
   fieldName: string;
@@ -110,7 +110,7 @@ export function sqlValueToSqliteString(
   val: SqlValue | ReadonlyArray<SqlValue>,
 ): string {
   if (Array.isArray(val)) {
-    return val.map((v) => sqlValueToSqliteString(v)).join(',');
+    return val.map((v) => sqlValueToSqliteString(v)).join(', ');
   }
   if (val instanceof Uint8Array) {
     throw new Error("Can't pass blob back to trace processor as value");
@@ -301,10 +301,5 @@ export async function createVirtualTable(args: {
 }): Promise<DisposableSqlEntity> {
   const {engine, using, name = makeTempName()} = args;
   await engine.query(`CREATE VIRTUAL TABLE ${name} USING ${using}`);
-  return {
-    name,
-    [Symbol.asyncDispose]: async () => {
-      await engine.tryQuery(`DROP TABLE IF EXISTS ${name}`);
-    },
-  };
+  return createDisposableSqlEntity(engine, name, 'TABLE');
 }

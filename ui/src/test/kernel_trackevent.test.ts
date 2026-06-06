@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import {test, Page} from '@playwright/test';
+import {test, type Page} from '@playwright/test';
 import {PerfettoTestHelper} from './perfetto_ui_test_helper';
 
 test.describe.configure({mode: 'serial'});
@@ -51,5 +51,7 @@ test('kernel trackevent tracks', async () => {
   await ThreadGrp.scrollIntoViewIfNeeded();
   await pth.toggleTrackGroup(ThreadGrp);
 
-  await pth.waitForIdleAndScreenshot('ftrace_kernel_trackevent.png');
+  await pth.waitForIdleAndScreenshot('ftrace_kernel_trackevent.png', {
+    locator: page.locator('.pf-timeline-page__timeline'),
+  });
 });

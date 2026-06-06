@@ -18,8 +18,8 @@
  * retrieve their values, and potentially render custom UI for them.
  */
 
-import {z} from 'zod';
-import m from 'mithril';
+import type {z} from 'zod';
+import type m from 'mithril';
 
 export type SettingRenderer<T> = (setting: Setting<T>) => m.Children;
 
@@ -37,6 +37,12 @@ export interface SettingDescriptor<T> {
   readonly description: string;
   // The Zod schema used for validating the setting's value, and defining the
   // structure and type of this setting.
+  //
+  // Secret fields: If a schema field contains sensitive data (e.g. API tokens,
+  // passwords), annotate it with `.meta({secret: true})`. This allows any
+  // future settings export feature to identify and strip these fields
+  // automatically. Example:
+  //   z.object({ token: z.string().meta({secret: true}) })
   readonly schema: z.ZodType<T>;
   // The default value of the setting if the setting is absent from the
   // underlying storage.
@@ -48,6 +54,12 @@ export interface SettingDescriptor<T> {
   // settings page. Required for settings that are move complex than a primitive
   // type, such as objects or arrays.
   readonly render?: SettingRenderer<T>;
+  // If true, the setting is hidden from the settings page and can only be
+  // changed programmatically. Use this for internal UI state that's persisted
+  // through the settings machinery but isn't meant for users to edit directly,
+  // such as panel positions or sidebar visibility, to avoid cluttering the
+  // settings page.
+  readonly headless?: boolean;
 }
 
 /**
@@ -90,4 +102,10 @@ export interface SettingsManager {
    * @returns True if a reload is required, false otherwise.
    */
   isReloadRequired(): boolean;
+
+  /**
+   * Get the a setting by its ID.
+   * @param id The unique identifier of the setting.
+   */
+  get<T>(id: string): Setting<T> | undefined;
 }

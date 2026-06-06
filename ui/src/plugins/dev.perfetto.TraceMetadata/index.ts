@@ -14,19 +14,13 @@
 
 import m from 'mithril';
 import {Time} from '../../base/time';
-import {DatasetSliceTrack} from '../../components/tracks/dataset_slice_track';
+import {SliceTrack} from '../../components/tracks/slice_track';
 import {Timestamp} from '../../components/widgets/timestamp';
-import {PerfettoPlugin} from '../../public/plugin';
-import {Trace} from '../../public/trace';
+import type {PerfettoPlugin} from '../../public/plugin';
+import type {Trace} from '../../public/trace';
 import {TrackNode} from '../../public/workspace';
 import {SourceDataset} from '../../trace_processor/dataset';
-import {
-  LONG,
-  NUM,
-  NUM_NULL,
-  STR,
-  STR_NULL,
-} from '../../trace_processor/query_result';
+import {LONG, NUM, STR, STR_NULL} from '../../trace_processor/query_result';
 import {DetailsShell} from '../../widgets/details_shell';
 import {GridLayout, GridLayoutColumn} from '../../widgets/grid_layout';
 import {Section} from '../../widgets/section';
@@ -46,7 +40,7 @@ export default class implements PerfettoPlugin {
       return;
     }
     const uri = `/clock_snapshots`;
-    const track = new DatasetSliceTrack({
+    const track = SliceTrack.create({
       trace,
       uri,
       dataset: new SourceDataset({
@@ -72,7 +66,7 @@ export default class implements PerfettoPlugin {
           clock_name: STR_NULL,
           clock_value: LONG,
           snapshot_id: NUM,
-          machine_id: NUM_NULL,
+          machine_id: NUM,
         },
       }),
       detailsPanel: (row) => {
@@ -98,7 +92,7 @@ export default class implements PerfettoPlugin {
                       }),
                       m(TreeNode, {
                         left: 'Timestamp',
-                        right: m(Timestamp, {ts: Time.fromRaw(row.ts)}),
+                        right: m(Timestamp, {trace, ts: Time.fromRaw(row.ts)}),
                       }),
                       m(TreeNode, {
                         left: 'clock_id',
@@ -118,7 +112,7 @@ export default class implements PerfettoPlugin {
                       }),
                       m(TreeNode, {
                         left: 'machine_id ',
-                        right: row.machine_id ?? 'NULL',
+                        right: row.machine_id,
                       }),
                     ),
                   ),
@@ -136,7 +130,7 @@ export default class implements PerfettoPlugin {
     const trackNode = new TrackNode({uri, name: 'Clock Snapshots'});
     const group = trace.plugins
       .getPlugin(StandardGroupsPlugin)
-      .getOrCreateStandardGroup(trace.workspace, 'SYSTEM');
+      .getOrCreateStandardGroup(trace.defaultWorkspace, 'SYSTEM');
     group.addChildInOrder(trackNode);
   }
 }

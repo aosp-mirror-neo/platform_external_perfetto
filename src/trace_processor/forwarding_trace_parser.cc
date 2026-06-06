@@ -25,15 +25,19 @@
 #include "perfetto/ext/base/status_macros.h"
 #include "perfetto/trace_processor/basic_types.h"
 #include "src/trace_processor/importers/common/chunked_trace_reader.h"
+#include "src/trace_processor/importers/common/clock_tracker.h"
+#include "src/trace_processor/importers/common/global_stats_tracker.h"
 #include "src/trace_processor/importers/common/process_tracker.h"
 #include "src/trace_processor/importers/common/trace_file_tracker.h"
-#include "src/trace_processor/importers/proto/proto_trace_reader.h"
 #include "src/trace_processor/sorter/trace_sorter.h"
 #include "src/trace_processor/storage/stats.h"
 #include "src/trace_processor/tables/metadata_tables_py.h"
 #include "src/trace_processor/trace_reader_registry.h"
 #include "src/trace_processor/types/trace_processor_context.h"
+#include "src/trace_processor/util/clock_synchronizer.h"
 #include "src/trace_processor/util/trace_type.h"
+
+#include "protos/perfetto/common/builtin_clock.pbzero.h"
 
 namespace perfetto::trace_processor {
 namespace {
@@ -59,6 +63,8 @@ std::optional<TraceSorter::SortingMode> GetMinimumSortingMode(
     case kAndroidLogcatTraceType:
     case kArtHprofTraceType:
     case kArtMethodTraceType:
+    case kArtMethodV2TraceType:
+    case kCollapsedStackTraceType:
     case kCtraceTraceType:
     case kFuchsiaTraceType:
     case kGeckoTraceType:
@@ -67,6 +73,9 @@ std::optional<TraceSorter::SortingMode> GetMinimumSortingMode(
     case kNinjaLogTraceType:
     case kPerfDataTraceType:
     case kPerfTextTraceType:
+    case kPprofTraceType:
+    case kPrimesTraceType:
+    case kSimpleperfProtoTraceType:
     case kSystraceTraceType:
     case kTarTraceType:
     case kUnknownTraceType:
@@ -96,8 +105,9 @@ base::Status ForwardingTraceParser::Init(const TraceBlobView& blob) {
   PERFETTO_CHECK(!reader_);
 
   {
-    auto scoped_trace = input_context_->storage->TraceExecutionTimeIntoStats(
-        stats::guess_trace_type_duration_ns);
+    auto scoped_trace =
+        input_context_->global_stats_tracker->TraceExecutionTimeIntoStats(
+            stats::guess_trace_type_duration_ns);
     trace_type_ = GuessTraceType(blob.data(), blob.size());
   }
   if (trace_type_ == kUnknownTraceType) {
@@ -122,15 +132,72 @@ base::Status ForwardingTraceParser::Init(const TraceBlobView& blob) {
   }
   input_context_->trace_file_tracker->StartParsing(file_id_, trace_type_);
 
-  // TODO(b/334978369) Make sure kProtoTraceType and kSystraceTraceType are
-  // parsed first so that we do not get issues with
-  // SetPidZeroIsUpidZeroIdleProcess()
-  trace_context_ = input_context_->ForkContextForTrace(file_id_.value, 0);
-  if (trace_type_ == kProtoTraceType || trace_type_ == kSystraceTraceType) {
-    trace_context_->process_tracker->SetPidZeroIsUpidZeroIdleProcess();
+  if (IsContainerTraceType(trace_type_)) {
+    PERFETTO_DCHECK(!input_context_->trace_state);
+    trace_context_ = input_context_;
+  } else {
+    // TODO(b/334978369) Make sure kProtoTraceType and kSystraceTraceType are
+    // parsed first so that we do not get issues with
+    // SetPidZeroIsUpidZeroIdleProcess()
+    trace_context_ = input_context_->ForkContextForTrace(file_id_, 0);
+    if (trace_type_ == kProtoTraceType || trace_type_ == kSystraceTraceType) {
+      trace_context_->process_tracker->SetPidZeroIsUpidZeroIdleProcess();
+    }
   }
   ASSIGN_OR_RETURN(reader_, input_context_->reader_registry->CreateTraceReader(
                                 trace_type_, trace_context_));
+
+  // Centralize clock setup for all trace formats. Every format declares the
+  // clock domain its native timestamps are expressed in (its "trace clock"),
+  // and we do two things with it:
+  //
+  //   1. Claim it as the global trace-time clock. The first trace to claim
+  //      wins; later claims are silently ignored, so the global clock is
+  //      stable regardless of how many traces an archive (e.g. a ZIP) holds.
+  //
+  //   2. Register a deferred identity sync for the same clock. If this trace
+  //      does NOT win the global clock (e.g. a proto trace in the same archive
+  //      claimed BOOTTIME first) and the trace clock is not otherwise linked
+  //      into the clock graph via a ClockSnapshot, a zero-offset identity edge
+  //      is injected on the first conversion. This keeps the trace's
+  //      timestamps convertible instead of silently dropping every event. When
+  //      a real ClockSnapshot does link the clock (e.g. proto provides
+  //      BOOTTIME<->MONOTONIC), that real relationship is used instead.
+  //
+  // Proto traces are special: their clock is whatever ParseClockSnapshot reads
+  // from primary_trace_clock, set later, so here we only register BOOTTIME as
+  // the deferred fallback and do not claim the global clock now.
+  //
+  // TODO: once traces can carry a JSON schema that overrides clock handling,
+  // the per-format selection below should consult it.
+  using ClockId = ClockTracker::ClockId;
+  std::optional<ClockId> trace_clock;
+  bool claim_global_clock = true;
+  if (trace_type_ == kProtoTraceType) {
+    trace_clock = ClockId::Machine(protos::pbzero::BUILTIN_CLOCK_BOOTTIME);
+    claim_global_clock = false;
+  } else if (trace_type_ == kSystraceTraceType ||
+             trace_type_ == kSimpleperfProtoTraceType ||
+             trace_type_ == kPerfTextTraceType ||
+             trace_type_ == kPerfDataTraceType ||
+             trace_type_ == kArtMethodTraceType ||
+             trace_type_ == kArtMethodV2TraceType) {
+    trace_clock = ClockId::Machine(protos::pbzero::BUILTIN_CLOCK_MONOTONIC);
+  } else if (trace_type_ == kFuchsiaTraceType) {
+    trace_clock = ClockId::Machine(protos::pbzero::BUILTIN_CLOCK_BOOTTIME);
+  } else if (trace_type_ == kGeckoTraceType || trace_type_ == kJsonTraceType ||
+             trace_type_ == kInstrumentsXmlTraceType) {
+    trace_clock = ClockId::TraceFile(trace_context_->trace_id().value);
+  } else if (trace_type_ == kAndroidDumpstateTraceType ||
+             trace_type_ == kAndroidLogcatTraceType) {
+    trace_clock = ClockId::Machine(protos::pbzero::BUILTIN_CLOCK_REALTIME);
+  }
+  if (trace_clock) {
+    if (claim_global_clock) {
+      trace_context_->clock_tracker->SetGlobalClock(*trace_clock);
+    }
+    trace_context_->clock_tracker->AddDeferredIdentitySync(*trace_clock);
+  }
   return base::OkStatus();
 }
 
@@ -144,14 +211,20 @@ base::Status ForwardingTraceParser::Parse(TraceBlobView blob) {
   return reader_->Parse(std::move(blob));
 }
 
-base::Status ForwardingTraceParser::NotifyEndOfFile() {
+base::Status ForwardingTraceParser::OnPushDataToSorter() {
   if (reader_) {
-    RETURN_IF_ERROR(reader_->NotifyEndOfFile());
+    return reader_->OnPushDataToSorter();
+  }
+  return base::OkStatus();
+}
+
+void ForwardingTraceParser::OnEventsFullyExtracted() {
+  if (reader_) {
+    reader_->OnEventsFullyExtracted();
   }
   if (trace_type_ != kUnknownTraceType) {
     input_context_->trace_file_tracker->DoneParsing(file_id_, trace_size_);
   }
-  return base::OkStatus();
 }
 
 }  // namespace perfetto::trace_processor

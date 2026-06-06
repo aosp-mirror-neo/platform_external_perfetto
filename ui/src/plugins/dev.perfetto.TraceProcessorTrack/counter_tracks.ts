@@ -12,17 +12,47 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import {CounterOptions} from '../../components/tracks/base_counter_track';
-import {TopLevelTrackGroup, TrackGroupSchema} from './types';
+import type m from 'mithril';
+import type {YMode} from '../../components/tracks/counter_track';
+import type {TopLevelTrackGroup, TrackGroupSchema} from './types';
 
-type CounterMode = CounterOptions['yMode'];
+type CounterMode = YMode;
+
+type DescriptionRenderer = () => m.Children;
 
 interface CounterTrackTypeSchema {
-  type: string;
-  topLevelGroup: TopLevelTrackGroup;
-  group: string | TrackGroupSchema | undefined;
-  shareYAxis?: true;
-  mode?: CounterMode;
+  readonly type: string;
+  readonly topLevelGroup: TopLevelTrackGroup;
+  readonly group: string | TrackGroupSchema | undefined;
+  readonly shareYAxis?: true;
+  readonly mode?: CounterMode;
+  readonly unit?: string;
+
+  /**
+   * Optional function to provide a rich description renderer for the track.
+   *
+   * This function is called during track registration to generate custom
+   * descriptive content that will be displayed to users. The function receives
+   * the track name as input and returns a Mithril render function that produces
+   * the actual description content.
+   *
+   * If the track has a description in the trace, that will be used
+   * automatically so you don't need to define one here.
+   *
+   * @param trackDetails.name - The raw name of the track from the trace.
+   * @param trackDetails.description - The description from the trace, if
+   * available.
+   * @returns A Mithril render function that produces the description content
+   *
+   * @example
+   * ```typescript
+   * description: ({name}) => () => m('span', `Custom description for ${name}`)
+   * ```
+   */
+  readonly description?: (trackDetails: {
+    readonly name?: string;
+    readonly description?: string;
+  }) => DescriptionRenderer | undefined;
 }
 
 export const COUNTER_TRACK_SCHEMAS: ReadonlyArray<CounterTrackTypeSchema> = [
@@ -99,37 +129,32 @@ export const COUNTER_TRACK_SCHEMAS: ReadonlyArray<CounterTrackTypeSchema> = [
   {
     type: 'cpu_capacity',
     topLevelGroup: 'CPU',
-    group: 'CPU Capacity',
+    group: 'Capacity',
   },
   {
     type: 'cpu_frequency_throttle',
     topLevelGroup: 'CPU',
-    group: 'CPU Frequency Throttling',
+    group: 'Frequency Throttling',
   },
   {
     type: 'cpu_max_frequency_limit',
     topLevelGroup: 'CPU',
-    group: 'CPU Max Frequency',
+    group: 'Max Frequency',
   },
   {
     type: 'cpu_min_frequency_limit',
     topLevelGroup: 'CPU',
-    group: 'CPU Min Frequency',
+    group: 'Min Frequency',
   },
   {
     type: 'cpu_nr_running',
     topLevelGroup: 'CPU',
-    group: 'CPU Number Running',
+    group: 'Number Running',
   },
   {
     type: 'cpu_utilization',
     topLevelGroup: 'CPU',
-    group: 'CPU Utilization',
-  },
-  {
-    type: 'cpustat',
-    topLevelGroup: 'CPU',
-    group: 'CPU Stat',
+    group: 'Utilization',
   },
   {
     type: 'cros_ec_sensorhub_data',
@@ -140,6 +165,11 @@ export const COUNTER_TRACK_SCHEMAS: ReadonlyArray<CounterTrackTypeSchema> = [
     type: 'diskstat',
     topLevelGroup: 'IO',
     group: 'Diskstat',
+  },
+  {
+    type: 'etw_meminfo',
+    topLevelGroup: 'MEMORY',
+    group: 'ETW Memory Counters',
   },
   {
     type: 'f2fs_iostat_latency',
@@ -164,16 +194,6 @@ export const COUNTER_TRACK_SCHEMAS: ReadonlyArray<CounterTrackTypeSchema> = [
   {
     type: 'fuchsia_counter',
     topLevelGroup: 'PROCESS',
-    group: undefined,
-  },
-  {
-    type: 'gpu_counter',
-    topLevelGroup: 'GPU',
-    group: 'GPU Counters',
-  },
-  {
-    type: 'gpu_memory',
-    topLevelGroup: 'GPU',
     group: undefined,
   },
   {
@@ -287,6 +307,9 @@ export const COUNTER_TRACK_SCHEMAS: ReadonlyArray<CounterTrackTypeSchema> = [
     type: 'proc_stat_runtime',
     topLevelGroup: 'PROCESS',
     group: undefined,
+    // These are better visualized as deltas because they represent cumulative
+    // runtime.
+    mode: 'delta',
   },
   {
     type: 'process_gpu_memory',
@@ -302,6 +325,7 @@ export const COUNTER_TRACK_SCHEMAS: ReadonlyArray<CounterTrackTypeSchema> = [
     type: 'process_memory',
     topLevelGroup: 'PROCESS',
     group: undefined,
+    unit: 'B',
   },
   {
     type: 'psi',
@@ -318,6 +342,11 @@ export const COUNTER_TRACK_SCHEMAS: ReadonlyArray<CounterTrackTypeSchema> = [
     type: 'smaps',
     topLevelGroup: 'PROCESS',
     group: undefined,
+  },
+  {
+    type: 'slabinfo',
+    topLevelGroup: 'MEMORY',
+    group: 'Slab',
   },
   {
     type: 'sysprop_counter',
@@ -345,34 +374,9 @@ export const COUNTER_TRACK_SCHEMAS: ReadonlyArray<CounterTrackTypeSchema> = [
     group: undefined,
   },
   {
-    type: 'virtgpu_latency',
-    topLevelGroup: 'GPU',
-    group: 'Virtgpu Latency',
-  },
-  {
-    type: 'virtgpu_num_free',
-    topLevelGroup: 'GPU',
-    group: 'Virtgpu num_free',
-  },
-  {
     type: 'vmstat',
     topLevelGroup: 'MEMORY',
     group: 'vmstat',
-  },
-  {
-    type: 'vulkan_device_mem_allocation',
-    topLevelGroup: 'GPU',
-    group: 'Vulkan Allocations',
-  },
-  {
-    type: 'vulkan_device_mem_bind',
-    topLevelGroup: 'GPU',
-    group: 'Vulkan Binds',
-  },
-  {
-    type: 'vulkan_driver_mem',
-    topLevelGroup: 'GPU',
-    group: 'Vulkan Driver Memory',
   },
   {
     type: 'battery_status',
@@ -398,5 +402,10 @@ export const COUNTER_TRACK_SCHEMAS: ReadonlyArray<CounterTrackTypeSchema> = [
     type: 'android_dma_heap_change',
     topLevelGroup: 'THREAD',
     group: undefined,
+  },
+  {
+    type: 'pixel_fwtp_counters',
+    topLevelGroup: 'HARDWARE',
+    group: 'Pixel Firmware',
   },
 ];

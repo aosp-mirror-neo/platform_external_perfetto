@@ -13,7 +13,7 @@
 // limitations under the License.
 
 import {exists} from '../../base/utils';
-import {Engine} from '../../trace_processor/engine';
+import type {Engine} from '../../trace_processor/engine';
 import {STR} from '../../trace_processor/query_result';
 
 export enum CauseProcess {
@@ -140,9 +140,9 @@ export class ScrollJankCauseMap {
   }
 
   public static getEventLatencyDetails(
-    eventLatency: string,
+    eventLatency: string | undefined,
   ): EventLatencyStageDetails | undefined {
-    if (eventLatency in ScrollJankCauseMap.instance.causes) {
+    if (eventLatency && eventLatency in ScrollJankCauseMap.instance.causes) {
       return ScrollJankCauseMap.instance.causes[eventLatency];
     }
     return undefined;

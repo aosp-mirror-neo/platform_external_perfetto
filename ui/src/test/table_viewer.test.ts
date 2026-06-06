@@ -12,31 +12,44 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import {test, Page, Locator} from '@playwright/test';
+import {test, type Page, type Locator} from '@playwright/test';
 import {PerfettoTestHelper} from './perfetto_ui_test_helper';
 
-test.describe.configure({mode: 'parallel'});
+test.describe.configure({mode: 'serial'});
 
 let pth: PerfettoTestHelper;
 let page: Page;
 
-async function clickTableHeader(headerName: string | RegExp) {
-  await page
-    .locator('.pf-content tr.header a.pf-anchor', {hasText: headerName})
-    .click();
+// Locate the header cell with the given column name.
+function locateHeaderCells(text?: string): Locator {
+  const columnHeaders = page.getByRole('columnheader');
+  if (text === undefined) {
+    return columnHeaders;
+  } else {
+    return columnHeaders.filter({has: page.getByText(text, {exact: true})});
+  }
 }
 
-function getTableCells(text?: string | RegExp): Locator {
-  return page.locator(
-    '.pf-details-shell .pf-generic-table tr:not(.header) a.pf-anchor',
-    {
-      hasText: text,
-    },
-  );
+// Locate the data cells, optionally filtered by text.
+function locateDataCells(text?: string): Locator {
+  const cells = page.getByRole('cell');
+  if (text === undefined) {
+    return cells;
+  } else {
+    return cells.filter({has: page.getByText(text, {exact: true})});
+  }
 }
 
-async function clickFirstTableCell(text: string | RegExp) {
-  await getTableCells(text).nth(0).click();
+async function clickColumnContextMenu(headerName?: string) {
+  const cell = locateHeaderCells(headerName);
+  await cell.hover(); // Hover to reveal the menu button.
+  await cell.getByRole('button', {name: 'Column menu'}).click();
+}
+
+async function clickCellContextMenu(text?: string) {
+  const cell = locateDataCells(text).nth(0);
+  await cell.hover(); // Hover to reveal the menu button.
+  await cell.getByRole('button', {name: 'Cell menu'}).click();
 }
 
 test.beforeEach(async ({browser}, _testInfo) => {
@@ -52,68 +65,88 @@ test('slices with same name', async () => {
   await page
     .locator('.pf-details-shell a.pf-anchor', {hasText: sliceName})
     .click();
-  await pth.clickMenuItem('Slices with the same name');
-  await clickTableHeader(/^id/);
+  await pth.clickMenuItem('Slices with the same name (across trace)');
+  await clickColumnContextMenu('id');
   await pth.clickMenuItem('Sort: lowest first');
-  await pth.waitForIdleAndScreenshot(`slices-with-same-name.png`);
+  await pth.waitForIdleAndScreenshot(`slices-with-same-name.png`, {
+    locator: page.locator('.pf-drawer-panel__drawer'),
+  });
 });
 
 test('Table interactions', async () => {
   await pth.openTraceFile('chrome_scroll_without_vsync.pftrace');
 
   // Show the slice table via command.
-  await pth.runCommand('perfetto.ShowTable.slice');
+  await pth.runCommand('org.chromium.ShowTable.slice');
   // Sort the table by id for consistent ordering.
-  await clickTableHeader(/^id/);
+  await clickColumnContextMenu('id');
   await pth.clickMenuItem('Sort: lowest first');
-  await pth.waitForIdleAndScreenshot(`slices-table.png`);
+  await pth.waitForIdleAndScreenshot(`slices-table.png`, {
+    locator: page.locator('.pf-drawer-panel__drawer'),
+  });
 
   // Hide `category` column.
-  await clickTableHeader('category');
+  await clickColumnContextMenu('category');
   await pth.clickMenuItem('Hide');
-  await pth.waitForIdleAndScreenshot(`slices-table-hide-column.png`);
+  await pth.waitForIdleAndScreenshot(`slices-table-hide-column.png`, {
+    locator: page.locator('.pf-drawer-panel__drawer'),
+  });
 
   // Sort the table by dur in descending order. Note that we must explicitly exclude
   // the "thread_dur" column, as it also contains "dur" in its name.
-  clickTableHeader(/^dur/);
+  await clickColumnContextMenu('dur');
   await pth.clickMenuItem('Sort: highest first');
-  await pth.waitForIdleAndScreenshot(`slices-table-sorted.png`);
+  await pth.waitForIdleAndScreenshot(`slices-table-sorted.png`, {
+    locator: page.locator('.pf-drawer-panel__drawer'),
+  });
 
   // Filter out all "EventLatency" slices.
-  clickFirstTableCell('EventLatency');
+  await clickCellContextMenu('EventLatency');
   await pth.clickMenuItem('Add filter');
   await pth.clickMenuItem('not equals');
-  await pth.waitForIdleAndScreenshot(`slices-table-filter1.png`);
+  await pth.waitForIdleAndScreenshot(`slices-table-filter1.png`, {
+    locator: page.locator('.pf-drawer-panel__drawer'),
+  });
 
   // Filter to thread-only slices by clicking on the second NULL value.
-  await getTableCells('NULL').nth(1).click();
+  await clickCellContextMenu('null');
   await pth.clickMenuItem('Add filter');
   await pth.clickMenuItem('is not null');
-  await pth.waitForIdleAndScreenshot(`slices-table-filter2.png`);
+  await pth.waitForIdleAndScreenshot(`slices-table-filter2.png`, {
+    locator: page.locator('.pf-drawer-panel__drawer'),
+  });
 
   // Filter to LatencyInfo.Flow events.
-  clickFirstTableCell('LatencyInfo.Flow');
+  await clickCellContextMenu('LatencyInfo.Flow');
   await pth.clickMenuItem('Add filter');
   await pth.clickMenuItem(/^equals/);
-  await pth.waitForIdleAndScreenshot(`slices-table-filter3.png`);
+  await pth.waitForIdleAndScreenshot(`slices-table-filter3.png`, {
+    locator: page.locator('.pf-drawer-panel__drawer'),
+  });
 
   // Add argument.
-  await clickTableHeader(/^name/);
+  await clickColumnContextMenu('name');
   await pth.clickMenuItem('Add column');
   await pth.clickMenuItem('arg_set_id');
   await pth.clickMenuItem('chrome_latency_info.trace_id');
-  await pth.waitForIdleAndScreenshot(`slices-table-add-argument.png`);
+  await pth.waitForIdleAndScreenshot(`slices-table-add-argument.png`, {
+    locator: page.locator('.pf-drawer-panel__drawer'),
+  });
 
   // Sort by argument.
-  await clickTableHeader('chrome_latency_info.trace_id');
+  await clickColumnContextMenu('arg_set_id[chrome_latency_info.trace_id]');
   await pth.clickMenuItem('Sort: highest first');
-  await pth.waitForIdleAndScreenshot(`slices-table-sort-by-argument.png`);
+  await pth.waitForIdleAndScreenshot(`slices-table-sort-by-argument.png`, {
+    locator: page.locator('.pf-drawer-panel__drawer'),
+  });
 
   // Sort by argument.
-  await clickFirstTableCell('3390');
+  await clickCellContextMenu('3390');
   await pth.clickMenuItem('Add filter');
   await pth.clickMenuItem('not equals');
-  await pth.waitForIdleAndScreenshot(`slices-table-filter-by-argument.png`);
+  await pth.waitForIdleAndScreenshot(`slices-table-filter-by-argument.png`, {
+    locator: page.locator('.pf-drawer-panel__drawer'),
+  });
 });
 
 //
@@ -126,25 +159,31 @@ test('Go to slice', async () => {
   await pth.openTraceFile('chrome_scroll_without_vsync.pftrace');
 
   // Show the slice table via command.
-  await pth.runCommand('perfetto.ShowTable.slice');
+  await pth.runCommand('org.chromium.ShowTable.slice');
   // Sort the table by id for consistent ordering.
-  await clickTableHeader(/^id/);
+  await clickColumnContextMenu('id');
   await pth.clickMenuItem('Sort: lowest first');
-  await pth.waitForIdleAndScreenshot(`open-table.png`);
+  await pth.waitForIdleAndScreenshot(`open-table.png`, {
+    locator: page.locator('.pf-drawer-panel__drawer'),
+  });
 
   // Sort the table by dur in descending order. Note that we must explicitly exclude
   // the "thread_dur" column, as it also contains "dur" in its name.
-  await clickTableHeader(/^dur/);
+  await clickColumnContextMenu('dur');
   await pth.clickMenuItem('Sort: highest first');
-  await pth.waitForIdleAndScreenshot(`sorted.png`);
+  await pth.waitForIdleAndScreenshot(`sorted.png`, {
+    locator: page.locator('.pf-drawer-panel__drawer'),
+  });
 
   // Go to the first slice.
-  await getTableCells().nth(0).click();
+  await locateDataCells().nth(0).locator('.pf-anchor').click();
   await pth.waitForIdleAndScreenshot(`go-to.png`);
 
   // Go to current selection tab.
   await pth.switchToTab('Current Selection');
-  await pth.waitForIdleAndScreenshot(`current-selection.png`);
+  await pth.waitForIdleAndScreenshot(`current-selection.png`, {
+    locator: page.locator('.pf-drawer-panel__drawer'),
+  });
 });
 
 test('Go to thread_state', async () => {
@@ -152,65 +191,82 @@ test('Go to thread_state', async () => {
   await pth.openTraceFile('api34_startup_cold.perfetto-trace');
 
   // Show the slice table via command.
-  await pth.runCommand('perfetto.ShowTable.thread_state');
+  await pth.runCommand('org.chromium.ShowTable.thread_state');
   // Sort the table by id for consistent ordering.
-  await clickTableHeader(/^id/);
+  await clickColumnContextMenu('id');
   await pth.clickMenuItem('Sort: lowest first');
-  await pth.waitForIdleAndScreenshot(`open-table.png`);
+  await pth.waitForIdleAndScreenshot(`open-table.png`, {
+    locator: page.locator('.pf-drawer-panel__drawer'),
+  });
 
   // Sort the table by dur in descending order. Note that we must explicitly exclude
   // the "thread_dur" column, as it also contains "dur" in its name.
-  await clickTableHeader(/^dur/);
+  await clickColumnContextMenu('dur');
   await pth.clickMenuItem('Sort: highest first');
-  await pth.waitForIdleAndScreenshot(`sorted.png`);
+  await pth.waitForIdleAndScreenshot(`sorted.png`, {
+    locator: page.locator('.pf-drawer-panel__drawer'),
+  });
 
   // Filter out sleeps.
-  await clickFirstTableCell(/^S/);
+  await clickCellContextMenu('S');
   await pth.clickMenuItem('Add filter');
   await pth.clickMenuItem('not equals');
-  await pth.waitForIdleAndScreenshot(`filtered.png`);
+  await pth.waitForIdleAndScreenshot(`filtered.png`, {
+    locator: page.locator('.pf-drawer-panel__drawer'),
+  });
 
   // Go to the first thread_state.
-  await getTableCells().nth(0).click();
+  await locateDataCells().nth(0).locator('.pf-anchor').click();
   await pth.waitForIdleAndScreenshot(`go-to.png`);
 
   // Go to current selection tab.
   await pth.switchToTab('Current Selection');
-  await pth.waitForIdleAndScreenshot(`current-selection.png`);
+  await pth.waitForIdleAndScreenshot(`current-selection.png`, {
+    locator: page.locator('.pf-drawer-panel__drawer'),
+  });
 });
 
 test('Go to sched', async () => {
+  // This test can take a little longer
+  test.slow();
+
   // Open Android trace with kernel scheduling data.
   await pth.openTraceFile('api34_startup_cold.perfetto-trace');
 
   // Show the slice table via command.
-  await pth.runCommand('perfetto.ShowTable.sched');
+  await pth.runCommand('org.chromium.ShowTable.sched');
   // Sort the table by id for consistent ordering.
-  await clickTableHeader(/^id/);
+  await clickColumnContextMenu('id');
   await pth.clickMenuItem('Sort: lowest first');
-  await pth.waitForIdleAndScreenshot(`open-table.png`);
+  await pth.waitForIdleAndScreenshot(`open-table.png`, {
+    locator: page.locator('.pf-drawer-panel__drawer'),
+  });
 
   // Sort the table by dur in descending order. Note that we must explicitly exclude
   // the "thread_dur" column, as it also contains "dur" in its name.
-  await clickTableHeader(/^dur/);
+  await clickColumnContextMenu('dur');
   await pth.clickMenuItem('Sort: highest first');
-  await pth.waitForIdleAndScreenshot(`sorted.png`);
+  await pth.waitForIdleAndScreenshot(`sorted.png`, {
+    locator: page.locator('.pf-drawer-panel__drawer'),
+  });
 
   // Filter out idle.
-  await clickFirstTableCell('swapper');
+  await clickCellContextMenu('120');
   await pth.clickMenuItem('Add filter');
-  await getTableCells('120').nth(0).click();
-  await pth.clickMenuItem('Add filter');
-  await pth.clickMenuItem('not equals');
-  await pth.waitForIdleAndScreenshot(`filtered.png`);
+  await pth.clickMenuItem('not equals to');
+  await pth.waitForIdleAndScreenshot(`filtered.png`, {
+    locator: page.locator('.pf-drawer-panel__drawer'),
+  });
 
   // Go to the first slice.
-  await getTableCells().nth(0).click();
+  await locateDataCells().nth(0).click();
   await pth.waitForIdleAndScreenshot(`go-to.png`);
 
   // Go to current selection tab.
   await pth.switchToTab('Current Selection');
-  await pth.waitForIdleAndScreenshot(`current-selection.png`);
+  await pth.waitForIdleAndScreenshot(`current-selection.png`, {
+    locator: page.locator('.pf-drawer-panel__drawer'),
+  });
 });
 
 //
@@ -221,42 +277,54 @@ test('Go to process', async () => {
   await pth.openTraceFile('chrome_scroll_without_vsync.pftrace');
 
   // Show the slice table via command.
-  await pth.runCommand('perfetto.ShowTable.process');
+  await pth.runCommand('org.chromium.ShowTable.process');
   // Sort the table by id for consistent ordering.
-  await clickTableHeader(/^upid/);
+  await clickColumnContextMenu('upid');
   await pth.clickMenuItem('Sort: lowest first');
-  await pth.waitForIdleAndScreenshot(`open-table.png`);
+  await pth.waitForIdleAndScreenshot(`open-table.png`, {
+    locator: page.locator('.pf-drawer-panel__drawer'),
+  });
 
   // Sort the table by dur in descending order. Note that we must explicitly exclude
   // the "thread_dur" column, as it also contains "dur" in its name.
-  await clickTableHeader(/^name/);
+  await clickColumnContextMenu('name');
   await pth.clickMenuItem('Sort: highest first');
-  await pth.waitForIdleAndScreenshot(`sorted.png`);
+  await pth.waitForIdleAndScreenshot(`sorted.png`, {
+    locator: page.locator('.pf-drawer-panel__drawer'),
+  });
 
   // Go to the first process.
-  await getTableCells().nth(0).click();
+  await clickCellContextMenu();
   await pth.clickMenuItem('Show process details');
-  await pth.waitForIdleAndScreenshot(`go-to.png`);
+  await pth.waitForIdleAndScreenshot(`go-to.png`, {
+    locator: page.locator('.pf-drawer-panel__drawer'),
+  });
 });
 
 test('Go to thread', async () => {
   await pth.openTraceFile('chrome_scroll_without_vsync.pftrace');
 
   // Show the slice table via command.
-  await pth.runCommand('perfetto.ShowTable.thread');
+  await pth.runCommand('org.chromium.ShowTable.thread');
   // Sort the table by id for consistent ordering.
-  await clickTableHeader(/^utid/);
+  await clickColumnContextMenu('utid');
   await pth.clickMenuItem('Sort: lowest first');
-  await pth.waitForIdleAndScreenshot(`open-table.png`);
+  await pth.waitForIdleAndScreenshot(`open-table.png`, {
+    locator: page.locator('.pf-drawer-panel__drawer'),
+  });
 
   // Sort the table by dur in descending order. Note that we must explicitly exclude
   // the "thread_dur" column, as it also contains "dur" in its name.
-  await clickTableHeader(/^name/);
+  await clickColumnContextMenu('name');
   await pth.clickMenuItem('Sort: highest first');
-  await pth.waitForIdleAndScreenshot(`sorted.png`);
+  await pth.waitForIdleAndScreenshot(`sorted.png`, {
+    locator: page.locator('.pf-drawer-panel__drawer'),
+  });
 
   // Go to the first thread.
-  await getTableCells().nth(0).click();
+  await clickCellContextMenu();
   await pth.clickMenuItem('Show thread details');
-  await pth.waitForIdleAndScreenshot(`go-to.png`);
+  await pth.waitForIdleAndScreenshot(`go-to.png`, {
+    locator: page.locator('.pf-drawer-panel__drawer'),
+  });
 });

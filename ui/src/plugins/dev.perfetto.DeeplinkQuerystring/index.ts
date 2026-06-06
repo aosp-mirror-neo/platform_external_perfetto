@@ -17,12 +17,12 @@
 // trace is loaded. This plugin deals with kicking off the relevant logic
 // once the trace has loaded.
 
-import {Trace} from '../../public/trace';
-import {PerfettoPlugin} from '../../public/plugin';
-import {addQueryResultsTab} from '../../components/query_table/query_result_tab';
+import type {Trace} from '../../public/trace';
+import type {PerfettoPlugin} from '../../public/plugin';
+import QueryPagePlugin from '../dev.perfetto.QueryPage';
 import {Time} from '../../base/time';
-import {RouteArgs} from '../../public/route_schema';
-import {App} from '../../public/app';
+import type {RouteArgs} from '../../public/route_schema';
+import type {App} from '../../public/app';
 import {exists} from '../../base/utils';
 import {NUM} from '../../trace_processor/query_result';
 
@@ -42,6 +42,7 @@ let routeArgsForFirstTrace: RouteArgs | undefined;
  */
 export default class implements PerfettoPlugin {
   static readonly id = 'dev.perfetto.DeeplinkQuerystring';
+  static readonly dependencies = [QueryPagePlugin];
 
   static onActivate(app: App): void {
     routeArgsForFirstTrace = app.initialRouteArgs;
@@ -65,7 +66,7 @@ export default class implements PerfettoPlugin {
         );
       }
       if (initialRouteArgs.query !== undefined) {
-        addQueryResultsTab(trace, {
+        trace.plugins.getPlugin(QueryPagePlugin).addQueryResultsTab({
           query: initialRouteArgs.query,
           title: 'Deeplink Query',
         });
@@ -86,7 +87,7 @@ function zoomPendingDeeplink(trace: Trace, visStart: string, visEnd: string) {
   ) {
     return;
   }
-  trace.timeline.setViewportTime(visualStart, visualEnd);
+  trace.timeline.panSpanIntoView(visualStart, visualEnd, {align: 'zoom'});
 }
 
 async function selectInitialRouteArgs(trace: Trace, args: RouteArgs) {

@@ -1,4 +1,4 @@
-// Copyright (C) 2024 The Android Open Source Project
+// Copyright (C) 2025 The Android Open Source Project
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -12,9 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import './styles.scss';
 import m from 'mithril';
-import {PerfettoPlugin} from '../../public/plugin';
-import {Trace} from '../../public/trace';
+import type {PerfettoPlugin} from '../../public/plugin';
+import type {Trace} from '../../public/trace';
 import {TraceInfoPage} from './trace_info_page';
 
 export default class implements PerfettoPlugin {
@@ -23,14 +24,14 @@ export default class implements PerfettoPlugin {
   async onTraceLoad(trace: Trace): Promise<void> {
     trace.pages.registerPage({
       route: '/info',
-      render: () => m(TraceInfoPage, {trace}),
+      render: (subpage) => m(TraceInfoPage, {trace, subpage: subpage}),
     });
     trace.sidebar.addMenuItem({
       section: 'current_trace',
-      text: 'Info and stats',
+      text: 'Overview',
       href: '#!/info',
       icon: 'info',
-      sortOrder: 10,
+      sortOrder: 15,
     });
   }
 }

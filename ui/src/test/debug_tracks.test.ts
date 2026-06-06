@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import {test, Page} from '@playwright/test';
+import {test, type Page} from '@playwright/test';
 import {PerfettoTestHelper} from './perfetto_ui_test_helper';
 
 test.describe.configure({mode: 'serial'});
@@ -40,22 +40,34 @@ test('debug tracks', async () => {
   await omnibox.press('Enter');
   await pth.waitForPerfettoIdle();
 
-  await page.getByRole('button', {name: 'Show debug track'}).click();
+  await page.getByRole('button', {name: 'Add debug track'}).click();
   await pth.waitForPerfettoIdle();
+  await pth.waitForIdleAndScreenshot('debug track menu.png', {
+    locator: page.locator('.pf-add-debug-track-menu'),
+  });
+
   await page.keyboard.type('debug track'); // The track name
   await page.keyboard.press('Enter');
   await pth.waitForPerfettoIdle();
-  await pth.waitForIdleAndScreenshot('debug track added.png');
+  await pth.waitForIdleAndScreenshot('debug track added.png', {
+    locator: page.locator('.pf-timeline-page__timeline'),
+  });
 
   // Click on a slice on the debug track.
   await page.mouse.click(590, 180);
   await pth.waitForPerfettoIdle();
-  await pth.waitForIdleAndScreenshot('debug slice clicked.png');
+  await pth.waitForIdleAndScreenshot('debug slice clicked.png', {
+    locator: page.locator('.pf-timeline-page__timeline'),
+  });
 
   // Close the debug track.
-  await pth.locateTrack('debug track').getByText('close').first().click();
+  const track = pth.locateTrack('debug track');
+  await track.locator('.pf-track__shell').hover();
+  await track.getByText('close').first().click();
   await pth.waitForPerfettoIdle();
-  await pth.waitForIdleAndScreenshot('debug track removed.png');
+  await pth.waitForIdleAndScreenshot('debug track removed.png', {
+    locator: page.locator('.pf-timeline-page__timeline'),
+  });
 });
 
 test('debug tracks pivot', async () => {
@@ -68,18 +80,13 @@ test('debug tracks pivot', async () => {
   await pth.waitForPerfettoIdle();
   await omnibox.press('Enter');
 
-  await page.getByRole('button', {name: 'Show debug track'}).click();
+  await page.getByRole('button', {name: 'Add debug track'}).click();
   await pth.waitForPerfettoIdle();
   await page.keyboard.type('pivot'); // The track name
   await page.locator('.pf-popup-portal #pivot').selectOption('category');
   await page.keyboard.press('Enter');
   await pth.waitForPerfettoIdle();
   await pth.waitForIdleAndScreenshot('debug track pivot.png', {
-    clip: {
-      x: (await pth.sidebarSize()).width,
-      y: 180,
-      width: 1920,
-      height: 600,
-    },
+    locator: page.locator('.pf-timeline-page__timeline'),
   });
 });

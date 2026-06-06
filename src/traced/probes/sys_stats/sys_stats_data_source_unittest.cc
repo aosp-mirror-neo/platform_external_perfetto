@@ -16,6 +16,8 @@
 
 #include <unistd.h>
 
+#include <limits>
+
 #include "perfetto/base/compiler.h"
 #include "perfetto/ext/base/file_utils.h"
 #include "perfetto/ext/base/string_utils.h"
@@ -32,7 +34,6 @@
 #include "protos/perfetto/trace/sys_stats/sys_stats.gen.h"
 
 using ::testing::_;
-using ::testing::Invoke;
 using ::testing::Return;
 using ::testing::UnorderedElementsAre;
 
@@ -209,17 +210,25 @@ const char kMockPsi[] = R"(
 some avg10=23.10 avg60=5.06 avg300=15.10 total=417963
 full avg10=9.00 avg60=19.20 avg300=3.23 total=205933)";
 
+const char kMockSlabinfo[] = R"(slabinfo - version: 2.1
+# name            <active_objs> <num_objs> <objsize> <objperslab> <pagesperslab> : tunables <limit> <batchcount> <sharedfactor> : slabdata <active_slabs> <num_slabs> <sharedavail>
+nf_conntrack          12     12    320   12    1 : tunables   32   16    8 : slabdata      1      1      0
+kmalloc-64          100    100     64   64    1 : tunables   32   16    8 : slabdata      2      2      0)";
+
 const uint64_t kMockThermalTemp = 25000;
 const char kMockThermalType[] = "TSR0";
 const uint64_t kMockCpuIdleStateTime = 10000;
 const char kMockCpuIdleStateName[] = "MOCK_STATE_NAME";
 const uint64_t kMockIntelGpuFreq = 300;
+const uint64_t kMockAdrenoGpuFreq = 400'000'000;
 // kMockAMDGpuFreq whitespace is intentional.
+// clang-format off
 const char kMockAMDGpuFreq[] = R"(
 0: 200Mhz 
 1: 400Mhz *
 2: 2000Mhz 
 )";
+// clang-format on
 class TestSysStatsDataSource : public SysStatsDataSource {
  public:
   TestSysStatsDataSource(base::TaskRunner* task_runner,
@@ -270,6 +279,8 @@ base::ScopedFile MockOpenReadOnly(const char* path) {
     EXPECT_GT(pwrite(tmp_.fd(), kMockDiskStat, strlen(kMockDiskStat), 0), 0);
   } else if (base::StartsWith(path, "/proc/pressure/")) {
     EXPECT_GT(pwrite(tmp_.fd(), kMockPsi, strlen(kMockPsi), 0), 0);
+  } else if (!strcmp(path, "/proc/slabinfo")) {
+    EXPECT_GT(pwrite(tmp_.fd(), kMockSlabinfo, strlen(kMockSlabinfo), 0), 0);
   } else {
     PERFETTO_FATAL("Unexpected file opened %s", path);
   }
@@ -494,9 +505,9 @@ TEST_F(SysStatsDataSourceTest, ThermalZones) {
   EXPECT_CALL(*data_source, OpenDirAndLogOnErrorOnce(
                                 "/sys/class/thermal/",
                                 data_source->GetThermalErrorLoggedAddress()))
-      .WillRepeatedly(Invoke([&fake_thermal_symdir] {
+      .WillRepeatedly([&fake_thermal_symdir] {
         return base::ScopedDir(opendir(fake_thermal_symdir.path().c_str()));
-      }));
+      });
 
   EXPECT_CALL(*data_source,
               ReadFileToUInt64("/sys/class/thermal/thermal_zone0/temp"))
@@ -547,17 +558,17 @@ TEST_F(SysStatsDataSourceTest, CpuIdleStates) {
   EXPECT_CALL(*data_source, OpenDirAndLogOnErrorOnce(
                                 "/sys/devices/system/cpu/",
                                 data_source->GetCpuIdleErrorLoggedAddress()))
-      .WillOnce(Invoke([&fake_cpuidle] {
+      .WillOnce([&fake_cpuidle] {
         return base::ScopedDir(opendir(fake_cpuidle.path().c_str()));
-      }));
+      });
 
   EXPECT_CALL(*data_source, OpenDirAndLogOnErrorOnce(
                                 "/sys/devices/system/cpu/cpu0/cpuidle/",
                                 data_source->GetCpuIdleErrorLoggedAddress()))
-      .WillRepeatedly(Invoke([&fake_cpuidle] {
+      .WillRepeatedly([&fake_cpuidle] {
         std::string path = fake_cpuidle.path() + "/cpu0/cpuidle";
         return base::ScopedDir(opendir(path.c_str()));
-      }));
+      });
 
   EXPECT_CALL(
       *data_source,
@@ -595,6 +606,9 @@ TEST_F(SysStatsDataSourceTest, IntelGpuFrequency) {
   config.set_sys_stats_config_raw(sys_cfg.SerializeAsString());
   auto data_source = GetSysStatsDataSource(config);
 
+  // Ignore other GPU freq calls.
+  EXPECT_CALL(*data_source,
+              ReadFileToUInt64("/sys/class/kgsl/kgsl-3d0/devfreq/cur_freq"));
   EXPECT_CALL(*data_source,
               ReadFileToUInt64("/sys/class/drm/card0/gt_act_freq_mhz"))
       .WillRepeatedly(Return(std::optional<uint64_t>(kMockIntelGpuFreq)));
@@ -618,6 +632,8 @@ TEST_F(SysStatsDataSourceTest, AMDGpuFrequency) {
 
   // Ignore other GPU freq calls.
   EXPECT_CALL(*data_source,
+              ReadFileToUInt64("/sys/class/kgsl/kgsl-3d0/devfreq/cur_freq"));
+  EXPECT_CALL(*data_source,
               ReadFileToUInt64("/sys/class/drm/card0/gt_act_freq_mhz"));
   EXPECT_CALL(*data_source,
               ReadFileToString("/sys/class/drm/card0/device/pp_dpm_sclk"))
@@ -631,6 +647,27 @@ TEST_F(SysStatsDataSourceTest, AMDGpuFrequency) {
   EXPECT_EQ(sys_stats.gpufreq_mhz_size(), 1);
   uint32_t amd_gpufreq = 400;
   EXPECT_EQ(sys_stats.gpufreq_mhz()[0], amd_gpufreq);
+}
+
+TEST_F(SysStatsDataSourceTest, AdrenoGpuFrequency) {
+  DataSourceConfig config;
+  protos::gen::SysStatsConfig sys_cfg;
+  sys_cfg.set_gpufreq_period_ms(10);
+  config.set_sys_stats_config_raw(sys_cfg.SerializeAsString());
+  auto data_source = GetSysStatsDataSource(config);
+
+  EXPECT_CALL(*data_source,
+              ReadFileToUInt64("/sys/class/kgsl/kgsl-3d0/devfreq/cur_freq"))
+      .WillRepeatedly(Return(std::optional<uint64_t>(kMockAdrenoGpuFreq)));
+
+  WaitTick(data_source.get());
+
+  protos::gen::TracePacket packet = writer_raw_->GetOnlyTracePacket();
+  ASSERT_TRUE(packet.has_sys_stats());
+  const auto& sys_stats = packet.sys_stats();
+  EXPECT_EQ(sys_stats.gpufreq_mhz_size(), 1);
+  uint32_t adreno_gpufreq = 400;
+  EXPECT_EQ(sys_stats.gpufreq_mhz()[0], adreno_gpufreq);
 }
 
 TEST_F(SysStatsDataSourceTest, DevfreqAll) {
@@ -664,9 +701,9 @@ TEST_F(SysStatsDataSourceTest, DevfreqAll) {
   EXPECT_CALL(*data_source, OpenDirAndLogOnErrorOnce(
                                 "/sys/class/devfreq/",
                                 data_source->GetDevfreqErrorLoggedAddress()))
-      .WillRepeatedly(Invoke([&fake_devfreq_symdir] {
+      .WillRepeatedly([&fake_devfreq_symdir] {
         return base::ScopedDir(opendir(fake_devfreq_symdir.path().c_str()));
-      }));
+      });
   EXPECT_CALL(*data_source, ReadDevfreqCurFreq("10010.devfreq_device_a"))
       .WillRepeatedly(Return(kDevfreq1));
   EXPECT_CALL(*data_source, ReadDevfreqCurFreq("10020.devfreq_device_b"))
@@ -857,6 +894,70 @@ TEST_F(SysStatsDataSourceTest, Psi) {
   EXPECT_EQ(sys_stats.psi()[4].total_ns(), 417963000u);
   EXPECT_EQ(sys_stats.psi()[5].resource(), PsiSample::PSI_RESOURCE_MEMORY_FULL);
   EXPECT_EQ(sys_stats.psi()[5].total_ns(), 205933000U);
+}
+
+TEST_F(SysStatsDataSourceTest, AcceptsMaxUint32Period) {
+  DataSourceConfig config;
+  protos::gen::SysStatsConfig sys_cfg;
+  sys_cfg.set_cpufreq_period_ms(std::numeric_limits<uint32_t>::max());
+  config.set_sys_stats_config_raw(sys_cfg.SerializeAsString());
+  auto data_source = GetSysStatsDataSource(config);
+
+  // Max uint32 is valid - just a very long polling interval (49 days)
+  WaitTick(data_source.get());
+  EXPECT_GT(data_source->tick_for_testing(), 0u);
+}
+
+TEST_F(SysStatsDataSourceTest, AcceptsLargePeriods) {
+  // Test that large periods (e.g., 24 hours) work correctly
+  constexpr uint32_t k24Hours = 1000 * 60 * 60 * 24;  // 24 hours
+  DataSourceConfig config;
+  protos::gen::SysStatsConfig sys_cfg;
+  sys_cfg.set_meminfo_period_ms(k24Hours);
+  config.set_sys_stats_config_raw(sys_cfg.SerializeAsString());
+  auto data_source = GetSysStatsDataSource(config);
+
+  // Should work fine with large periods
+  WaitTick(data_source.get());
+  EXPECT_GT(data_source->tick_for_testing(), 0u);
+}
+
+TEST_F(SysStatsDataSourceTest, HandlesLargePeriodModuloCorrectly) {
+  // Ensure that even at very large periods, the tick arithmetic doesn't
+  // overflow
+  constexpr uint32_t kLargePeriod = 1000 * 60 * 60 * 10;  // 10 hours
+  DataSourceConfig config;
+  protos::gen::SysStatsConfig sys_cfg;
+  sys_cfg.set_meminfo_period_ms(kLargePeriod);
+  config.set_sys_stats_config_raw(sys_cfg.SerializeAsString());
+  auto data_source = GetSysStatsDataSource(config);
+
+  // Verify tick_period_ms is set correctly and no crash or infinite loop
+  WaitTick(data_source.get());
+  EXPECT_GT(data_source->tick_for_testing(), 0u);
+}
+
+TEST_F(SysStatsDataSourceTest, Slabinfo) {
+  DataSourceConfig config;
+  protos::gen::SysStatsConfig sys_cfg;
+  sys_cfg.set_slab_period_ms(10);
+  config.set_sys_stats_config_raw(sys_cfg.SerializeAsString());
+  auto data_source = GetSysStatsDataSource(config);
+
+  WaitTick(data_source.get());
+
+  protos::gen::TracePacket packet = writer_raw_->GetOnlyTracePacket();
+  ASSERT_TRUE(packet.has_sys_stats());
+  const auto& sys_stats = packet.sys_stats();
+  ASSERT_EQ(sys_stats.slab_info_size(), 2);
+
+  EXPECT_EQ(sys_stats.slab_info()[0].name(), "nf_conntrack");
+  EXPECT_EQ(sys_stats.slab_info()[0].pages_per_slab(), 1u);
+  EXPECT_EQ(sys_stats.slab_info()[0].num_slabs(), 1u);
+
+  EXPECT_EQ(sys_stats.slab_info()[1].name(), "kmalloc-64");
+  EXPECT_EQ(sys_stats.slab_info()[1].pages_per_slab(), 1u);
+  EXPECT_EQ(sys_stats.slab_info()[1].num_slabs(), 2u);
 }
 
 }  // namespace

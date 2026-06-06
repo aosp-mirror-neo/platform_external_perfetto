@@ -12,12 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import {assertExists} from '../../../base/logging';
+import {assertExists} from '../../../base/assert';
 import {splitLinesNonEmpty} from '../../../base/string_utils';
 import protos from '../../../protos';
-import {ADV_PROC_ASSOC_PROBE_ID, PROC_STATS_DS_NAME} from './advanced';
-import {RecordProbe, RecordSubpage} from '../config/config_interfaces';
-import {TraceConfigBuilder} from '../config/trace_config_builder';
+import {
+  ADV_PROC_ASSOC_BUF_ID,
+  ADV_PROC_ASSOC_PROBE_ID,
+  PROC_STATS_DS_NAME,
+} from './advanced';
+import type {RecordProbe, RecordSubpage} from '../config/config_interfaces';
+import type {TraceConfigBuilder} from '../config/trace_config_builder';
 import {TypedMultiselect} from './widgets/multiselect';
 import {POLL_INTERVAL_SLIDER, Slider} from './widgets/slider';
 import {Textarea} from './widgets/textarea';
@@ -334,7 +338,7 @@ function polledProcStats(): RecordProbe {
     supportedPlatforms: ['ANDROID', 'LINUX', 'CHROME_OS'],
     settings,
     genConfig: function (tc: TraceConfigBuilder) {
-      const ds = tc.addDataSource(PROC_STATS_DS_NAME);
+      const ds = tc.addDataSource(PROC_STATS_DS_NAME, ADV_PROC_ASSOC_BUF_ID);
       // Because of the dependency on ADV_PROC_ASSOC_PROBE_ID, we expect
       // procThreadAssociation() to create the config first.
       const cfg = assertExists(ds.processStatsConfig);

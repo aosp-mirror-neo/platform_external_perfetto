@@ -40,6 +40,8 @@ SystemProbesModule::SystemProbesModule(
   RegisterForField(TracePacket::kSysStatsFieldNumber);
   RegisterForField(TracePacket::kSystemInfoFieldNumber);
   RegisterForField(TracePacket::kCpuInfoFieldNumber);
+  RegisterForField(TracePacket::kGpuInfoFieldNumber);
+  RegisterForField(TracePacket::kInterruptInfoFieldNumber);
 }
 
 ModuleResult SystemProbesModule::TokenizePacket(
@@ -55,6 +57,12 @@ ModuleResult SystemProbesModule::TokenizePacket(
     case TracePacket::kCpuInfoFieldNumber:
       parser_.ParseCpuInfo(decoder.cpu_info());
       return ModuleResult::Handled();
+    case TracePacket::kGpuInfoFieldNumber:
+      parser_.ParseGpuInfo(decoder.gpu_info());
+      return ModuleResult::Handled();
+    case TracePacket::kInterruptInfoFieldNumber:
+      parser_.ParseInterruptInfo(decoder.interrupt_info());
+      return ModuleResult::Handled();
   }
   return ModuleResult::Ignored();
 }
@@ -66,7 +74,7 @@ void SystemProbesModule::ParseTracePacketData(
     uint32_t field_id) {
   switch (field_id) {
     case TracePacket::kProcessTreeFieldNumber:
-      parser_.ParseProcessTree(decoder.process_tree());
+      parser_.ParseProcessTree(ts, decoder.process_tree());
       return;
     case TracePacket::kProcessStatsFieldNumber:
       parser_.ParseProcessStats(ts, decoder.process_stats());

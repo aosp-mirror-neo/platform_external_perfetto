@@ -332,6 +332,10 @@ There are two ways to use dynamic event name:
   TRACE_EVENT("category", perfetto::DynamicString{dynamic_name});
 ```
 
+DANGER: `perfetto::DynamicString` must be passed as a prvalue (temporary).
+        This is to ensure that the underlying string survives until the event
+        is recorded.
+
 Note: Below is the old way of using dynamic event names. It's not recommended
       anymore.
 
@@ -371,7 +375,9 @@ Some examples of valid combinations:
 
    ```C++
      TRACE_EVENT("category", "Name", [&](perfetto::EventContext ctx) {
-       ctx.event()->set_custom_value(...);
+       auto* debug_annotation = ctx.event()->add_debug_annotations();
+       debug_annotation->set_name("key");
+       debug_annotation->set_string_value("value");
      });
    ```
 
@@ -380,7 +386,9 @@ Some examples of valid combinations:
    ```C++
      TRACE_EVENT("category", "Name", time_in_nanoseconds,
          [&](perfetto::EventContext ctx) {
-       ctx.event()->set_custom_value(...);
+       auto* debug_annotation = ctx.event()->add_debug_annotations();
+       debug_annotation->set_name("key");
+       debug_annotation->set_string_value("value");
      });
    ```
 
@@ -421,7 +429,9 @@ Some examples of valid combinations:
      TRACE_EVENT("category", "Name", "arg", value1,
                  pbzero::TrackEvent::kFieldName, value2,
                  [&](perfetto::EventContext ctx) {
-                     ctx.event()->set_custom_value(...);
+                     auto* debug_annotation = ctx.event()->add_debug_annotations();
+                     debug_annotation->set_name("key");
+                     debug_annotation->set_string_value("value");
                  });
    ```
 
@@ -438,7 +448,9 @@ Some examples of valid combinations:
    ```C++
      TRACE_EVENT("category", "Name", perfetto::Track(1234),
                  [&](perfetto::EventContext ctx) {
-                     ctx.event()->set_custom_value(...);
+                     auto* debug_annotation = ctx.event()->add_debug_annotations();
+                     debug_annotation->set_name("key");
+                     debug_annotation->set_string_value("value");
                  });
    ```
 
@@ -454,7 +466,9 @@ Some examples of valid combinations:
    ```C++
      TRACE_EVENT("category", "Name", perfetto::Track(1234),
                  time_in_nanoseconds, [&](perfetto::EventContext ctx) {
-                     ctx.event()->set_custom_value(...);
+                     auto* debug_annotation = ctx.event()->add_debug_annotations();
+                     debug_annotation->set_name("key");
+                     debug_annotation->set_string_value("value");
                  });
    ```
 

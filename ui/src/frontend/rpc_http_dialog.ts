@@ -14,7 +14,7 @@
 
 import m from 'mithril';
 import protos from '../protos';
-import {assertExists} from '../base/logging';
+import {assertExists} from '../base/assert';
 import {VERSION} from '../gen/perfetto_version';
 import {HttpRpcEngine} from '../trace_processor/http_rpc_engine';
 import {showModal} from '../widgets/modal';
@@ -148,7 +148,7 @@ Trace processor RPC API: ${tpStatus.apiVersion}
 // trying to load a new trace. We do this ahead of time just to have a
 // consistent UX (i.e. so that the user can tell if the RPC is working without
 // having to open a trace).
-export async function CheckHttpRpcConnection(): Promise<void> {
+export async function checkHttpRpcConnection(): Promise<void> {
   const state = await HttpRpcEngine.checkConnection();
   AppImpl.instance.httpRpc.httpRpcAvailable = state.connected;
   if (!state.connected) {

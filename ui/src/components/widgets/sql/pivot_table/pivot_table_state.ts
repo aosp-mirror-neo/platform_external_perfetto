@@ -13,20 +13,21 @@
 // limitations under the License.
 
 import {AsyncLimiter} from '../../../../base/async_limiter';
-import {Trace} from '../../../../public/trace';
-import {Row} from '../../../../trace_processor/query_result';
-import {areFiltersEqual, Filter, Filters} from '../table/filters';
+import type {Trace} from '../../../../public/trace';
+import type {Row} from '../../../../trace_processor/query_result';
+import {areFiltersEqual, type Filter, Filters} from '../table/filters';
 import {buildSqlQuery} from '../table/query_builder';
 import {SimpleColumn} from '../table/simple_column';
-import {SqlColumn, sqlColumnId, SqlExpression} from '../table/sql_column';
-import {TableColumn} from '../table/table_column';
-import {SqlTableDescription} from '../table/table_description';
+import {type SqlColumn, sqlColumnId, SqlExpression} from '../table/sql_column';
+import type {TableColumn} from '../table/table_column';
+import type {SqlTableDescription} from '../table/table_description';
 import {moveArrayItem} from '../../../../base/array_utils';
-import {assertExists} from '../../../../base/logging';
-import {SortDirection} from '../../../../base/comparison_utils';
-import {Aggregation, expandAggregations} from './aggregations';
+import {assertExists} from '../../../../base/assert';
+import type {SortDirection} from '../../../../base/comparison_utils';
+import {type Aggregation, expandAggregations} from './aggregations';
 import {PivotTreeNode} from './pivot_tree_node';
 import {aggregationId, pivotId} from './ids';
+import {uuidv4} from '../../../../base/uuid';
 
 // Pivot and aggregation ids are human-readable, but are not valid SQLite identifiers,
 // so we need to generate valid aliases for them. We map the values back to be keyed
@@ -72,6 +73,7 @@ export class PivotTableState {
   public readonly table: SqlTableDescription;
   public readonly trace: Trace;
   public readonly filters: Filters;
+  public readonly uuid: string;
 
   private readonly pivots: TableColumn[] = [];
   private readonly aggregations: Aggregation[] = [];
@@ -86,6 +88,7 @@ export class PivotTableState {
   constructor(private readonly args: PivotTableStateArgs) {
     this.table = args.table;
     this.trace = args.trace;
+    this.uuid = uuidv4();
 
     this.pivots = [...args.pivots];
     this.aggregations =
@@ -190,6 +193,22 @@ export class PivotTableState {
       id,
       direction,
     });
+    this.data.result?.tree.sort(this.orderBy);
+  }
+
+  public clearPivotSort(pivot: TableColumn) {
+    const id = pivotId(pivot);
+    this.orderBy = this.orderBy.filter(
+      (c) => !(c.type === 'pivot' && c.id === id),
+    );
+    this.data.result?.tree.sort(this.orderBy);
+  }
+
+  public clearAggregationSort(agg: Aggregation) {
+    const id = aggregationId(agg);
+    this.orderBy = this.orderBy.filter(
+      (c) => !(c.type === 'aggregation' && c.id === id),
+    );
     this.data.result?.tree.sort(this.orderBy);
   }
 

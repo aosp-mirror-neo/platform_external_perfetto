@@ -13,19 +13,25 @@
 // limitations under the License.
 
 import m from 'mithril';
-import {ProbeSetting} from '../../config/config_interfaces';
-import {MultiSelect, MultiSelectDiff} from '../../../../widgets/multiselect';
+import type {ProbeSetting} from '../../config/config_interfaces';
+import {
+  MultiSelect,
+  type MultiSelectDiff,
+} from '../../../../widgets/multiselect';
 
 export interface CheckboxesAttrs<T> {
   title?: string;
   options: Map<string, T>;
   onChange?: (options: string[]) => void;
+  defaultSelected?: string[];
 }
 
 export class TypedMultiselect<T> implements ProbeSetting {
-  private _selectedKeys = new Set<string>();
+  private _selectedKeys: Set<string>;
 
-  constructor(readonly attrs: CheckboxesAttrs<T>) {}
+  constructor(readonly attrs: CheckboxesAttrs<T>) {
+    this._selectedKeys = new Set(attrs.defaultSelected ?? []);
+  }
 
   setEnabled(key: string, enabled: boolean) {
     if (enabled) {
@@ -56,8 +62,19 @@ export class TypedMultiselect<T> implements ProbeSetting {
   deserialize(state: unknown): void {
     if (Array.isArray(state) && state.every((x) => typeof x === 'string')) {
       this._selectedKeys.clear();
-      for (const key of state) {
-        this.attrs.options.has(key) && this._selectedKeys.add(key);
+      for (const item of state) {
+        // First, try direct key match
+        if (this.attrs.options.has(item)) {
+          this._selectedKeys.add(item);
+          continue;
+        }
+        // Otherwise, search for a key whose value matches
+        for (const [key, value] of this.attrs.options.entries()) {
+          if (value === item) {
+            this._selectedKeys.add(key);
+            break;
+          }
+        }
       }
     }
   }

@@ -12,24 +12,25 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import './overlay_container.scss';
 import m from 'mithril';
 import {classNames} from '../base/classnames';
 
 export interface OverlayContainerAttrs {
   // Fill parent container vertically.
-  readonly fillParent?: boolean;
+  readonly fillHeight?: boolean;
 }
 
 export class OverlayContainer
   implements m.ClassComponent<OverlayContainerAttrs>
 {
   view({attrs, children}: m.Vnode<OverlayContainerAttrs>) {
-    const {fillParent = false} = attrs as OverlayContainerAttrs;
+    const {fillHeight = false} = attrs as OverlayContainerAttrs;
     return m(
       '.pf-overlay-container',
       {
         className: classNames(
-          fillParent && 'pf-overlay-container--fill-parent',
+          fillHeight && 'pf-overlay-container--fill-height',
         ),
       },
       children,

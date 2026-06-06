@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import {assertTrue} from '../base/logging';
-import {Workspace, WorkspaceManager} from '../public/workspace';
+import {assertTrue} from '../base/assert';
+import {Workspace, type WorkspaceManager} from '../public/workspace';
 import {featureFlags} from './feature_flags';
 
 const DEFAULT_WORKSPACE_NAME = 'Default Workspace';

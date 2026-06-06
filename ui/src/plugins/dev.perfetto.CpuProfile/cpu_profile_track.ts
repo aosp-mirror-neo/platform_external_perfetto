@@ -13,37 +13,52 @@
 // limitations under the License.
 
 import {LONG, NUM} from '../../trace_processor/query_result';
-import {CpuProfileSampleFlamegraphDetailsPanel} from './cpu_profile_details_panel';
-import {Trace} from '../../public/trace';
-import {DatasetSliceTrack} from '../../components/tracks/dataset_slice_track';
+import type {Trace} from '../../public/trace';
 import {SourceDataset} from '../../trace_processor/dataset';
-import {Time} from '../../base/time';
-import {getColorForSample} from '../../components/colorizer';
+import type {FlamegraphState} from '../../widgets/flamegraph';
+import {createProfilingTrack} from './profiling_track';
 
-export function createCpuProfileTrack(trace: Trace, uri: string, utid: number) {
-  return new DatasetSliceTrack({
+export function createCpuProfileTrack(
+  trace: Trace,
+  uri: string,
+  utid: number,
+  detailsPanelState: FlamegraphState | undefined,
+  onDetailsPanelStateChange: (state: FlamegraphState) => void,
+) {
+  return createProfilingTrack(
     trace,
     uri,
-    dataset: new SourceDataset({
-      schema: {
-        id: NUM,
-        ts: LONG,
-        callsite_id: NUM,
-      },
-      src: `cpu_profile_stack_sample`,
-      filter: {
-        col: 'utid',
-        eq: utid,
-      },
-    }),
-    sliceName: () => 'CPU Sample',
-    colorizer: (row) => getColorForSample(row.callsite_id),
-    detailsPanel: (row) => {
-      return new CpuProfileSampleFlamegraphDetailsPanel(
-        trace,
-        Time.fromRaw(row.ts),
-        utid,
-      );
+    {
+      dataset: new SourceDataset({
+        schema: {
+          id: NUM,
+          ts: LONG,
+          callsiteId: NUM,
+        },
+        src: `
+          SELECT
+            id,
+            ts,
+            callsite_id AS callsiteId,
+            utid
+          FROM cpu_profile_stack_sample
+        `,
+        filter: {
+          col: 'utid',
+          eq: utid,
+        },
+      }),
+      callsiteQuery: (ts) => `
+        SELECT callsite_id
+        FROM cpu_profile_stack_sample
+        WHERE ts = ${ts} AND utid = ${utid}
+      `,
+      sqlModule: 'callstacks.stack_profile',
+      metricName: 'CPU Profile Samples',
+      panelTitle: 'CPU Profile Samples',
+      sliceName: 'CPU Sample',
     },
-  });
+    detailsPanelState,
+    onDetailsPanelStateChange,
+  );
 }

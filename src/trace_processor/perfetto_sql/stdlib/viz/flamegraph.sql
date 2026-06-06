@@ -19,8 +19,11 @@
 
 INCLUDE PERFETTO MODULE graphs.scan;
 
+INCLUDE PERFETTO MODULE std.metasql.unparenthesize;
+
 CREATE PERFETTO MACRO _viz_flamegraph_hash_coalesce(col ColumnName)
-RETURNS Expr AS IFNULL($col, 0);
+RETURNS Expr
+AS IFNULL($col, 0);
 
 -- For each frame in |tab|, returns a row containing the result of running
 -- all the filtering operations over that frame's name.
@@ -32,7 +35,7 @@ CREATE PERFETTO MACRO _viz_flamegraph_prepare_filter(
   hide_frame Expr,
   pivot Expr,
   impossible_stack_bits Expr,
-  grouping _ColumnNameList
+  grouping ColumnNameList
 )
 RETURNS TableOrSubquery
 AS (
@@ -181,7 +184,8 @@ AS (
 );
 
 CREATE PERFETTO MACRO _viz_flamegraph_s_prefix(col ColumnName)
-RETURNS Expr AS s.$col;
+RETURNS Expr
+AS s.$col;
 
 -- Propogates the cumulative value of the pivot nodes to the roots
 -- and computes the "fingerprint" of the path.
@@ -189,8 +193,8 @@ CREATE PERFETTO MACRO _viz_flamegraph_upwards_hash(
   source TableOrSubquery,
   filtered TableOrSubquery,
   accumulated TableOrSubquery,
-  grouping _ColumnNameList,
-  grouped _ColumnNameList
+  grouping ColumnNameList,
+  grouped ColumnNameList
 )
 RETURNS TableOrSubquery
 AS (
@@ -246,8 +250,8 @@ CREATE PERFETTO MACRO _viz_flamegraph_downwards_hash(
   source TableOrSubquery,
   filtered TableOrSubquery,
   accumulated TableOrSubquery,
-  grouping _ColumnNameList,
-  grouped _ColumnNameList,
+  grouping ColumnNameList,
+  grouped ColumnNameList,
   showDownward Expr
 )
 RETURNS TableOrSubquery
@@ -298,15 +302,12 @@ AS (
   ORDER BY hash
 );
 
-CREATE PERFETTO MACRO _col_list_id(a ColumnName)
-RETURNS Expr AS $a;
-
 -- Converts a table of hashes and paretn hashes into ids and parent
 -- ids, grouping all hashes together.
 CREATE PERFETTO MACRO _viz_flamegraph_merge_hashes(
   hashed TableOrSubquery,
-  grouping _ColumnNameList,
-  grouped_agged_exprs _ColumnNameList
+  grouping ColumnNameList,
+  grouped_agged_exprs ColumnNameList
 )
 RETURNS TableOrSubquery
 AS (
@@ -323,8 +324,8 @@ AS (
     -- The grouping columns should be passed through as-is because the
     -- hash took them into account: we would not merged any nodes where
     -- the grouping columns were different.
-    __intrinsic_token_apply!(_col_list_id, $grouping),
-    __intrinsic_token_apply!(_col_list_id, $grouped_agged_exprs),
+    metasql_unparenthesize_exprlist!($grouping),
+    metasql_unparenthesize_exprlist!($grouped_agged_exprs),
     SUM(value) AS value,
     SUM(cumulativeValue) AS cumulativeValue
   FROM $hashed c
@@ -333,9 +334,7 @@ AS (
 
 -- Performs a "layout" of nodes in the flamegraph relative to their
 -- siblings.
-CREATE PERFETTO MACRO _viz_flamegraph_local_layout(
-  merged TableOrSubquery
-)
+CREATE PERFETTO MACRO _viz_flamegraph_local_layout(merged TableOrSubquery)
 RETURNS TableOrSubquery
 AS (
   WITH partial_layout AS (
@@ -361,8 +360,8 @@ AS (
 CREATE PERFETTO MACRO _viz_flamegraph_global_layout(
   merged TableOrSubquery,
   layout TableOrSubquery,
-  grouping _ColumnNameList,
-  grouped _ColumnNameList
+  grouping ColumnNameList,
+  grouped ColumnNameList
 )
 RETURNS TableOrSubquery
 AS (

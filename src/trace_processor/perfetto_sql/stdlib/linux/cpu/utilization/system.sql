@@ -15,6 +15,8 @@
 
 INCLUDE PERFETTO MODULE linux.cpu.utilization.general;
 
+INCLUDE PERFETTO MODULE linux.cpu.utilization.thread_cpu;
+
 INCLUDE PERFETTO MODULE time.conversion;
 
 INCLUDE PERFETTO MODULE intervals.intersect;
@@ -27,10 +29,10 @@ INCLUDE PERFETTO MODULE intervals.intersect;
 -- period, which is defined as a multiply of |interval|. For this reason
 -- first and last period might have lower then real utilization.
 CREATE PERFETTO FUNCTION cpu_utilization_per_period(
-    -- Length of the period on which utilization should be averaged.
-    interval LONG
+  -- Length of the period on which utilization should be averaged.
+  interval LONG
 )
-RETURNS TABLE (
+RETURNS TABLE(
   -- Timestamp of start of a second.
   ts TIMESTAMP,
   -- Sum of average utilization over period.
@@ -41,23 +43,21 @@ RETURNS TABLE (
   -- Note: as the data is unnormalized, the values will be in the
   -- [0, cpu_count] range.
   unnormalized_utilization DOUBLE
-) AS
-SELECT
-  *
-FROM _cpu_avg_utilization_per_period!(
-  $interval,
-  (SELECT * FROM sched WHERE NOT utid IN
-    (
-      SELECT utid FROM thread WHERE is_idle
-    )
-  )
-);
+)
+AS
+SELECT *
+FROM _cpu_avg_utilization_per_period!($interval, (
+    SELECT *
+    FROM sched
+    WHERE
+      NOT (utid IN (SELECT utid FROM thread WHERE is_idle))
+  ));
 
 -- Table with system utilization per second.
 -- Utilization is calculated by sum of average utilization of each CPU every
 -- second. For this reason first and last second might have lower then real
 -- utilization.
-CREATE PERFETTO TABLE cpu_utilization_per_second (
+CREATE PERFETTO TABLE cpu_utilization_per_second(
   -- Timestamp of start of a second.
   ts TIMESTAMP,
   -- Sum of average utilization over period.
@@ -68,73 +68,116 @@ CREATE PERFETTO TABLE cpu_utilization_per_second (
   -- Note: as the data is unnormalized, the values will be in the
   -- [0, cpu_count] range.
   unnormalized_utilization DOUBLE
-) AS
-SELECT
-  ts,
-  utilization,
-  unnormalized_utilization
+)
+AS
+SELECT ts, utilization, unnormalized_utilization
 FROM cpu_utilization_per_period(time_from_s(1));
 
 -- Aggregated CPU statistics for whole trace. Results in only one row.
-CREATE PERFETTO TABLE cpu_cycles (
+CREATE PERFETTO TABLE cpu_cycles(
   -- Sum of CPU millicycles.
   millicycles LONG,
   -- Sum of CPU megacycles.
   megacycles LONG,
   -- Total runtime of all threads running on all CPUs.
-  runtime LONG,
+  runtime DURATION,
   -- Minimum CPU frequency in kHz.
   min_freq LONG,
   -- Maximum CPU frequency in kHz.
   max_freq LONG,
   -- Average CPU frequency in kHz.
   avg_freq LONG
-) AS
+)
+AS
 SELECT
-  cast_int!(SUM(dur * freq / 1000)) AS millicycles,
-  cast_int!(SUM(dur * freq / 1000) / 1e9) AS megacycles,
-  sum(dur) AS runtime,
-  min(freq) AS min_freq,
-  max(freq) AS max_freq,
-  cast_int!(SUM((dur * freq / 1000)) / SUM(dur / 1000)) AS avg_freq
-FROM _cpu_freq_per_thread;
+  sum(millicycles) AS millicycles,
+  cast_int!(SUM(millicycles) / 1e9) AS megacycles,
+  sum(runtime) AS runtime,
+  min(min_freq) AS min_freq,
+  max(max_freq) AS max_freq,
+  cast_int!(SUM(millicycles) / (SUM(runtime) / 1000)) AS avg_freq
+FROM cpu_cycles_per_thread_per_cpu;
 
 -- Aggregated CPU statistics in a provided interval. Results in one row.
+--
+-- This function is only designed to run over a small number of intervals
+-- (10-100 at most). It will be *very slow* for large sets of intervals.
 CREATE PERFETTO FUNCTION cpu_cycles_in_interval(
-    -- Start of the interval.
-    ts TIMESTAMP,
-    -- Duration of the interval.
-    dur LONG
+  -- Start of the interval.
+  ts TIMESTAMP,
+  -- Duration of the interval.
+  dur LONG
 )
-RETURNS TABLE (
+RETURNS TABLE(
   -- Sum of CPU millicycles.
   millicycles LONG,
   -- Sum of CPU megacycles.
   megacycles LONG,
   -- Total runtime of all threads running on all CPUs.
-  runtime LONG,
+  runtime DURATION,
+  -- Total runtime of all threads running on all CPUs, while 'awake' (CPUs not suspended).
+  awake_runtime DURATION,
   -- Minimum CPU frequency in kHz.
   min_freq LONG,
   -- Maximum CPU frequency in kHz.
   max_freq LONG,
   -- Average CPU frequency in kHz.
   avg_freq LONG
-) AS
+)
+AS
 SELECT
   cast_int!(SUM(ii.dur * freq / 1000)) AS millicycles,
   cast_int!(SUM(ii.dur * freq / 1000) / 1e9) AS megacycles,
   sum(ii.dur) AS runtime,
+  sum(to_monotonic(ii.ts + ii.dur) - to_monotonic(ii.ts)) AS awake_runtime,
   min(freq) AS min_freq,
   max(freq) AS max_freq,
-  cast_int!(SUM((ii.dur * freq / 1000)) / SUM(ii.dur / 1000)) AS avg_freq
+  cast_int!(SUM((ii.dur * freq / 1000))
+    / (SUM(CASE WHEN freq IS NOT NULL THEN ii.dur END) / 1000)) AS avg_freq
 FROM _interval_intersect_single!($ts, $dur, _cpu_freq_per_thread) AS ii
-JOIN _cpu_freq_per_thread
-  USING (id);
+JOIN _cpu_freq_per_thread USING (id);
+
+-- Returns a table of CPU utilization over a given interval.
+--
+-- Utilization  is computed as runtime over the duration of the interval.
+-- Utilization can be normalized (divide by number of cores) or unnormalized.
+--
+-- This function is only designed to run over a small number of intervals
+-- (10-100 at most). It will be *very slow* for large sets of intervals.
+CREATE PERFETTO FUNCTION cpu_utilization_in_interval(
+  -- Start of the interval.
+  ts TIMESTAMP,
+  -- Duration of the interval.
+  dur LONG
+)
+RETURNS TABLE(
+  -- Total runtime of all threads running on all CPUs, while 'awake' (CPUs not suspended).
+  awake_dur LONG,
+  -- Percentage of 'awake_dur' over the 'awake' duration of the interval, normalized by the number of CPUs.
+  -- Values in [0.0, 100.0]
+  awake_utilization DOUBLE,
+  -- Percentage of 'awake_dur' over the 'awake' duration of the interval, unnormalized.
+  -- Values in [0.0, 100.0 * <number_of_cpus>]
+  awake_unnormalized_utilization DOUBLE
+)
+AS
+SELECT
+  awake_runtime AS awake_dur,
+  round(
+    awake_runtime * 100.0 / (to_monotonic($ts + $dur) - to_monotonic($ts))
+    / (SELECT max(cpu) + 1 FROM cpu),
+    2
+  ) AS awake_utilization,
+  round(
+    awake_runtime * 100.0 / (to_monotonic($ts + $dur) - to_monotonic($ts)),
+    2
+  ) AS awake_unnormalized_utilization
+FROM cpu_cycles_in_interval($ts, $dur);
 
 -- Aggregated CPU statistics for each CPU.
-CREATE PERFETTO TABLE cpu_cycles_per_cpu (
+CREATE PERFETTO TABLE cpu_cycles_per_cpu(
   -- Unique CPU id. Joinable with `cpu.id`.
-  ucpu LONG,
+  ucpu JOINID(cpu.id),
   -- The number of the CPU. Might not be the same as ucpu in multi machine cases.
   cpu LONG,
   -- Sum of CPU millicycles.
@@ -142,37 +185,42 @@ CREATE PERFETTO TABLE cpu_cycles_per_cpu (
   -- Sum of CPU megacycles.
   megacycles LONG,
   -- Total runtime of all threads running on CPU.
-  runtime LONG,
+  runtime DURATION,
   -- Minimum CPU frequency in kHz.
   min_freq LONG,
   -- Maximum CPU frequency in kHz.
   max_freq LONG,
   -- Average CPU frequency in kHz.
   avg_freq LONG
-) AS
+)
+AS
 SELECT
   ucpu,
   cpu,
-  cast_int!(SUM(dur * freq / 1000)) AS millicycles,
-  cast_int!(SUM(dur * freq / 1000) / 1e9) AS megacycles,
-  sum(dur) AS runtime,
-  min(freq) AS min_freq,
-  max(freq) AS max_freq,
-  cast_int!(SUM((dur * freq / 1000)) / SUM(dur / 1000)) AS avg_freq
-FROM _cpu_freq_per_thread
+  sum(millicycles) AS millicycles,
+  cast_int!(SUM(millicycles) / 1e9) AS megacycles,
+  sum(runtime) AS runtime,
+  min(min_freq) AS min_freq,
+  max(max_freq) AS max_freq,
+  cast_int!(SUM(millicycles) / (SUM(runtime) / 1000)) AS avg_freq
+FROM cpu_cycles_per_thread_per_cpu
 GROUP BY
-  ucpu;
+  ucpu,
+  cpu;
 
 -- Aggregated CPU statistics for each CPU in a provided interval.
+--
+-- This function is only designed to run over a small number of intervals
+-- (10-100 at most). It will be *very slow* for large sets of intervals.
 CREATE PERFETTO FUNCTION cpu_cycles_per_cpu_in_interval(
-    -- Start of the interval.
-    ts TIMESTAMP,
-    -- Duration of the interval.
-    dur LONG
+  -- Start of the interval.
+  ts TIMESTAMP,
+  -- Duration of the interval.
+  dur LONG
 )
-RETURNS TABLE (
+RETURNS TABLE(
   -- Unique CPU id. Joinable with `cpu.id`.
-  ucpu LONG,
+  ucpu JOINID(cpu.id),
   -- CPU number.
   cpu LONG,
   -- Sum of CPU millicycles.
@@ -180,14 +228,15 @@ RETURNS TABLE (
   -- Sum of CPU megacycles.
   megacycles LONG,
   -- Total runtime of all threads running on CPU.
-  runtime LONG,
+  runtime DURATION,
   -- Minimum CPU frequency in kHz.
   min_freq LONG,
   -- Maximum CPU frequency in kHz.
   max_freq LONG,
   -- Average CPU frequency in kHz.
   avg_freq LONG
-) AS
+)
+AS
 SELECT
   ucpu,
   cpu,
@@ -196,9 +245,9 @@ SELECT
   sum(ii.dur) AS runtime,
   min(freq) AS min_freq,
   max(freq) AS max_freq,
-  cast_int!(SUM((ii.dur * freq / 1000)) / SUM(ii.dur / 1000)) AS avg_freq
+  cast_int!(SUM((ii.dur * freq / 1000))
+    / (SUM(CASE WHEN freq IS NOT NULL THEN ii.dur END) / 1000)) AS avg_freq
 FROM _interval_intersect_single!($ts, $dur, _cpu_freq_per_thread) AS ii
-JOIN _cpu_freq_per_thread
-  USING (id)
+JOIN _cpu_freq_per_thread USING (id)
 GROUP BY
   ucpu;

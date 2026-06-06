@@ -12,22 +12,23 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import {Migrate, Store} from '../base/store';
-import {TraceInfo} from './trace_info';
-import {Engine} from '../trace_processor/engine';
-import {App} from './app';
-import {TabManager} from './tab';
-import {TrackManager} from './track';
-import {Timeline} from './timeline';
-import {Workspace, WorkspaceManager} from './workspace';
-import {SelectionManager} from './selection';
-import {ScrollToArgs} from './scroll_helper';
-import {NoteManager} from './note';
-import {DisposableStack} from '../base/disposable_stack';
-import {Evt} from '../base/events';
-import {StatusbarManager} from './statusbar';
-import {MinimapManager} from './minimap';
-import {SearchManager} from './search';
+import type {Migrate, Store} from '../base/store';
+import type {TraceInfo} from './trace_info';
+import type {Engine} from '../trace_processor/engine';
+import type {App} from './app';
+import type {TabManager} from './tab';
+import type {TrackManager} from './track';
+import type {Timeline} from './timeline';
+import type {Workspace, WorkspaceManager} from './workspace';
+import type {SelectionManager} from './selection';
+import type {ScrollToArgs} from './scroll_helper';
+import type {NoteManager} from './note';
+import type {DisposableStack} from '../base/disposable_stack';
+import type {Evt} from '../base/events';
+import type {StatusbarManager} from './statusbar';
+import type {MinimapManager} from './minimap';
+import type {SearchManager} from './search';
+import type {InitialPageManager} from './initial_page';
 
 // Lists all the possible event listeners using the key as the event name and
 // the type as the type of the callback.
@@ -36,10 +37,10 @@ export interface EventListeners {
 }
 
 /**
- * The main API endpoint to interact programmaticaly with the UI and alter its
+ * The main API endpoint to interact programmatically with the UI and alter its
  * state once a trace is loaded. There are N+1 instances of this interface,
  * one for each plugin and one for the core (which, however, gets to see the
- * full AppImpl behind this to acces all the internal methods).
+ * full AppImpl behind this to access all the internal methods).
  * This interface is passed to plugins' onTraceLoad() hook and is injected
  * pretty much everywhere in core.
  */
@@ -50,12 +51,14 @@ export interface Trace extends App {
   readonly tabs: TabManager;
   readonly tracks: TrackManager;
   readonly selection: SelectionManager;
-  readonly workspace: Workspace;
+  readonly currentWorkspace: Workspace;
+  readonly defaultWorkspace: Workspace;
   readonly workspaces: WorkspaceManager;
   readonly traceInfo: TraceInfo;
   readonly statusbar: StatusbarManager;
   readonly minimap: MinimapManager;
   readonly search: SearchManager;
+  readonly initialPage: InitialPageManager;
 
   // Events.
   onTraceReady: Evt<void>;
@@ -65,7 +68,7 @@ export interface Trace extends App {
   scrollTo(args: ScrollToArgs): void;
 
   // Create a store mounted over the top of this plugin's persistent state.
-  mountStore<T>(migrate: Migrate<T>): Store<T>;
+  mountStore<T>(id: string, migrate: Migrate<T>): Store<T>;
 
   // Returns the blob of the current trace file.
   // If the trace is opened from a file or postmessage, the blob is returned
@@ -77,12 +80,6 @@ export interface Trace extends App {
   // code. These are on top of traceInfo.importErrors, which is a summary of
   // what TraceProcessor reports on the stats table at import time.
   get loadingErrors(): ReadonlyArray<string>;
-
-  // When the trace is opened via postMessage deep-linking, returns the sub-set
-  // of postMessageData.pluginArgs[pluginId] for the current plugin. If not
-  // present returns undefined.
-  readonly openerPluginArgs?: {[key: string]: unknown};
-
   // Trace scoped disposables. Will be destroyed when the trace is unloaded.
   readonly trash: DisposableStack;
 }
@@ -100,5 +97,3 @@ export interface Trace extends App {
 export interface TraceAttrs {
   trace: Trace;
 }
-
-export const TRACE_SUFFIX = '.perfetto-trace';

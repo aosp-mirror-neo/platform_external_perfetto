@@ -17,6 +17,7 @@ from recipe_engine.recipe_api import Property
 
 DEPS = [
     'depot_tools/gsutil',
+    'recipe_engine/archive',
     'recipe_engine/buildbucket',
     'recipe_engine/cipd',
     'recipe_engine/context',
@@ -59,6 +60,13 @@ ARTIFACTS = [
         'name': 'traced_probes',
         'exclude_platforms': ['windows-amd64']
     },
+    {
+        # GN shared_library target name; the output file is
+        # libheapprofd_glibc_preload.so (GN adds lib prefix + .so suffix).
+        'name': 'heapprofd_glibc_preload',
+        'file': 'libheapprofd_glibc_preload.so',
+        'include_platforms': ['linux-amd64', 'linux-arm', 'linux-arm64'],
+    },
 ]
 
 
@@ -74,7 +82,7 @@ def GnArgs(platform):
   (os, cpu) = platform.split('-')
   base_args = " ".join([
       'is_clang=true', 'monolithic_binaries=true', 'is_debug=false',
-      'enable_perfetto_winscope=false', 'enable_perfetto_etm_importer=false'
+      'enable_perfetto_etm_importer=false'
   ])
   if os not in ('android', 'linux', 'mac'):
     return base_args  # No cross-compiling on Windows.
@@ -82,29 +90,47 @@ def GnArgs(platform):
   return base_args + ' target_os="{}" target_cpu="{}"'.format(os, cpu)
 
 
+def should_build_artifact(artifact, platform):
+  if platform in artifact.get('exclude_platforms', []):
+    return False
+  include_platforms = artifact.get('include_platforms', None)
+  if include_platforms is not None and platform not in include_platforms:
+    return False
+  return True
+
+
 def UploadArtifact(api, ctx, platform, out_dir, artifact):
-  exclude_platforms = artifact.get('exclude_platforms', [])
-  if platform in exclude_platforms:
+  if not should_build_artifact(artifact, platform):
     return
 
   # We want to use the stripped binaries except on Windows where we don't generate
   # them.
-  exe_dir = out_dir if api.platform.is_win else out_dir.joinpath('stripped')
+  exe_dir = out_dir if api.platform.is_win else out_dir.join('stripped')
 
-  # Compute the exact artifact path
+  # Compute the exact artifact path. Use 'file' override when present (e.g.
+  # for shared libraries whose output name differs from the GN target name).
   gcs_upload_dir = ctx.maybe_git_tag if ctx.maybe_git_tag else ctx.git_revision
-  artifact_ext = artifact['name'] + ('.exe' if api.platform.is_win else '')
-  source_path = exe_dir.joinpath(artifact_ext)
+  if 'file' in artifact:
+    artifact_ext = artifact['file']
+  else:
+    artifact_ext = artifact['name'] + ('.exe' if api.platform.is_win else '')
+  source_path = exe_dir.join(artifact_ext)
 
-  # Upload to GCS bucket.
-  gcs_target_path = '{}/{}/{}'.format(gcs_upload_dir, platform, artifact_ext)
-  api.gsutil.upload(source_path, 'perfetto-luci-artifacts', gcs_target_path)
+  # Upload to GCS bucket - build all target paths first
+  gcs_paths = ['{}/{}/{}'.format(gcs_upload_dir, platform, artifact_ext)]
+  gcs_paths.append('latest/{}/{}'.format(platform, artifact_ext))
+  if ctx.maybe_git_tag:
+    gcs_paths.append('latest-tagged/{}/{}'.format(platform, artifact_ext))
 
-  # Uploads also the .pdb (debug symbols) to GCS.
-  pdb_path = exe_dir.joinpath(artifact_ext + '.pdb')
+  # Upload binary to all target paths
+  for gcs_path in gcs_paths:
+    api.gsutil.upload(source_path, 'perfetto-luci-artifacts', gcs_path)
+
+  # Upload .pdb files (Windows only) to all target paths
   if api.platform.is_win:
-    api.gsutil.upload(pdb_path, 'perfetto-luci-artifacts',
-                      gcs_target_path + '.pdb')
+    pdb_path = exe_dir.join(artifact_ext + '.pdb')
+    for gcs_path in gcs_paths:
+      api.gsutil.upload(pdb_path, 'perfetto-luci-artifacts', gcs_path + '.pdb')
 
   # Create the CIPD package definition from the artifact path.
   cipd_pkg_name = 'perfetto/{}/{}'.format(artifact['name'], platform)
@@ -114,7 +140,7 @@ def UploadArtifact(api, ctx, platform, out_dir, artifact):
 
   # Actually build the CIPD pakcage
   cipd_pkg_file_name = '{}-{}.cipd'.format(artifact['name'], platform)
-  cipd_pkg_file = api.path.cleanup_dir.joinpath(cipd_pkg_file_name)
+  cipd_pkg_file = api.path['cleanup'].join(cipd_pkg_file_name)
   api.cipd.build_from_pkg(
       pkg_def=pkg_def,
       output_package=cipd_pkg_file,
@@ -127,26 +153,69 @@ def UploadArtifact(api, ctx, platform, out_dir, artifact):
   if ctx.maybe_git_tag:
     tags['git_tag'] = ctx.maybe_git_tag
 
-  # Upload the package and regisiter with the 'latest' tag.
+  # Upload the package and register with refs
+  refs = ['latest']
+  if ctx.maybe_git_tag:
+    refs.append('latest-tagged')
+
   api.cipd.register(
       package_name=cipd_pkg_name,
       package_path=cipd_pkg_file,
-      refs=['latest'],
+      refs=refs,
       tags=tags,
   )
 
 
+def UploadSDK(api, ctx):
+  sdk_staging = api.path['cleanup'].join('sdk')
+  api.file.ensure_directory('ensure sdk staging', sdk_staging)
+
+  # We use --sdk all to generate both C and C++ SDKs.
+  # It will create perfetto.h, perfetto.cc, perfetto_c.h, perfetto_c.cc
+  # in the output directory.
+  api.step('generate sdk', [
+      'python3',
+      ctx.src_dir.join('tools', 'gen_amalgamated'), '--sdk', 'all', '--output',
+      sdk_staging.join('perfetto')
+  ])
+
+  gcs_upload_dir = ctx.maybe_git_tag if ctx.maybe_git_tag else ctx.git_revision
+  gcs_base_path = '{}/sdk'.format(gcs_upload_dir)
+
+  def zip_and_upload(name, files, gcs_name):
+    zip_path = api.path['cleanup'].join(gcs_name)
+    pkg = api.archive.package(sdk_staging)
+    for f in files:
+      pkg = pkg.with_file(sdk_staging.join(f))
+    pkg.archive('zip ' + name, zip_path)
+
+    # Upload to revision dir
+    api.gsutil.upload(zip_path, 'perfetto-luci-artifacts',
+                      '{}/{}'.format(gcs_base_path, gcs_name))
+
+    # Upload to latest
+    api.gsutil.upload(zip_path, 'perfetto-luci-artifacts',
+                      'latest/sdk/{}'.format(gcs_name))
+
+    if ctx.maybe_git_tag:
+      api.gsutil.upload(zip_path, 'perfetto-luci-artifacts',
+                        'latest-tagged/sdk/{}'.format(gcs_name))
+
+  zip_and_upload('cpp sdk', ['perfetto.h', 'perfetto.cc'],
+                 'perfetto-cpp-sdk-src.zip')
+  zip_and_upload('c sdk', ['perfetto_c.h', 'perfetto_c.cc'],
+                 'perfetto-c-sdk-src.zip')
+
+
 def BuildForPlatform(api, ctx, platform):
-  out_dir = ctx.src_dir.joinpath('out', platform)
+  out_dir = ctx.src_dir.join('out', platform)
 
   # Build Perfetto.
   # There should be no need for internet access here.
 
   with api.context(cwd=ctx.src_dir), api.macos_sdk(), api.windows_sdk():
     targets = [
-        x['name']
-        for x in ARTIFACTS
-        if platform not in x.get('exclude_platforms', [])
+        x['name'] for x in ARTIFACTS if should_build_artifact(x, platform)
     ]
     args = GnArgs(platform)
     api.step('gn gen',
@@ -164,7 +233,7 @@ def BuildForPlatform(api, ctx, platform):
 
 
 def RunSteps(api, repository):
-  src_dir = api.path.cache_dir.joinpath('builder', 'perfetto')
+  src_dir = api.path['cache'].join('builder', 'perfetto')
 
   # Crate the context we use in all the building stages.
   ctx = BuildContext(src_dir)
@@ -225,6 +294,10 @@ def RunSteps(api, repository):
       BuildForPlatform(api, ctx, 'linux-arm')
     with api.step.nest('linux-arm64'):
       BuildForPlatform(api, ctx, 'linux-arm64')
+
+    if 'official' in api.buildbucket.builder_name:
+      with api.step.nest('SDK upload'):
+        UploadSDK(api, ctx)
 
 
 def GenTests(api):

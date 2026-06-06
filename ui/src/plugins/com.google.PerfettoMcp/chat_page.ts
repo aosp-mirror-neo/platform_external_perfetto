@@ -13,38 +13,40 @@
 // limitations under the License.
 
 import m from 'mithril';
-import {Chat, GenerateContentResponse} from '@google/genai';
-import {Trace} from '../../public/trace';
+import type {Trace} from '../../public/trace';
 import {TextInput} from '../../widgets/text_input';
 import markdownit from 'markdown-it';
 import {Button, ButtonVariant} from '../../widgets/button';
 import {Intent} from '../../widgets/common';
+import type {Setting} from '../../public/settings';
+import type {GeminiChat, GeminiUsage} from './gemini_client';
 
-// Interface for a single message in the chat display
 interface ChatMessage {
   role: 'ai' | 'user' | 'error' | 'thought' | 'toolcall' | 'spacer';
   text: string;
 }
 
-// Interface for the component's attributes/properties
 export interface ChatPageAttrs {
   readonly trace: Trace;
-  readonly chat: Chat;
-  readonly showThoughts: boolean;
+  readonly chat: GeminiChat;
+  readonly showThoughts: Setting<boolean>;
+  readonly showTokens: Setting<boolean>;
 }
 
 export class ChatPage implements m.ClassComponent<ChatPageAttrs> {
   private messages: ChatMessage[];
   private userInput: string;
   private isLoading: boolean;
-  private useStream: boolean = true;
-  private showThoughts: boolean;
-  private readonly chat: Chat;
+  private showThoughts: Setting<boolean>;
+  private showTokens: Setting<boolean>;
+  private readonly chat: GeminiChat;
   private md: markdownit;
+  private usage?: GeminiUsage;
 
   constructor({attrs}: m.CVnode<ChatPageAttrs>) {
     this.chat = attrs.chat;
     this.showThoughts = attrs.showThoughts;
+    this.showTokens = attrs.showTokens;
     this.md = markdownit();
     this.userInput = '';
     this.isLoading = false;
@@ -56,47 +58,17 @@ export class ChatPage implements m.ClassComponent<ChatPageAttrs> {
     ];
   }
 
-  async processResponse(response: GenerateContentResponse) {
-    if (this.showThoughts) {
-      const candidateParts = response.candidates?.[0]?.content?.parts;
-      if (candidateParts !== undefined) {
-        candidateParts.forEach((part) => {
-          if (part.thought) {
-            this.messages.push({
-              role: 'thought',
-              text: part.text ?? 'unprintable',
-            });
-          } else if (part.functionCall) {
-            this.messages.push({
-              role: 'toolcall',
-              text: part.functionCall?.name ?? 'unprintable',
-            });
-          }
-        });
-      }
-    }
-
-    if (response.text !== undefined) {
-      this.updateAiResponse(response.text);
-    }
-
-    m.redraw();
-  }
-
-  updateAiResponse(text: string) {
-    const lastResponse = this.messages[this.messages.length - 1];
-    if (lastResponse.role == 'ai') {
-      lastResponse.text += text;
-      this.messages[this.messages.length - 1] = lastResponse;
+  private appendAiText(text: string) {
+    const last = this.messages[this.messages.length - 1];
+    if (last !== undefined && last.role === 'ai') {
+      last.text += text;
     } else {
-      this.messages.push({role: 'ai', text: text});
+      this.messages.push({role: 'ai', text});
     }
   }
 
   sendMessage = async () => {
     const trimmedInput = this.userInput.trim();
-
-    // Prevent sending empty messages or sending while a request is in flight
     if (trimmedInput === '' || this.isLoading) return;
 
     this.messages.push({role: 'user', text: trimmedInput});
@@ -105,22 +77,32 @@ export class ChatPage implements m.ClassComponent<ChatPageAttrs> {
     m.redraw();
 
     try {
-      if (this.useStream) {
-        const responseStream = await this.chat.sendMessageStream({
-          message: trimmedInput,
-        });
-
-        for await (const part of responseStream) {
-          this.processResponse(part);
+      for await (const evt of this.chat.sendMessage(trimmedInput)) {
+        switch (evt.type) {
+          case 'text':
+            this.appendAiText(evt.text);
+            break;
+          case 'thought':
+            if (this.showThoughts.get()) {
+              this.messages.push({role: 'thought', text: evt.text});
+            }
+            break;
+          case 'toolcall':
+            if (this.showThoughts.get()) {
+              this.messages.push({role: 'toolcall', text: evt.name});
+            }
+            // After a tool call, the next AI text belongs to a new turn.
+            this.messages.push({role: 'spacer', text: ''});
+            break;
+          case 'toolresult':
+            // No-op for now; could surface errors here.
+            break;
+          case 'usage':
+            this.usage = evt.usage;
+            break;
         }
-      } else {
-        const response = await this.chat.sendMessage({
-          message: trimmedInput,
-        });
-
-        this.processResponse(response);
+        m.redraw();
       }
-
       this.messages.push({role: 'spacer', text: ''});
       m.redraw();
     } catch (error) {
@@ -130,29 +112,24 @@ export class ChatPage implements m.ClassComponent<ChatPageAttrs> {
         text: 'Sorry, something went wrong. ' + error,
       });
     } finally {
-      // Stop loading whether the request succeeded or failed
       this.isLoading = false;
       m.redraw();
     }
   };
 
   view() {
-    // We return a fragment (an array) containing the style and the chat container.
     return m(
       '.pf-ai-chat-panel',
       m(
         '.pf-ai-chat-panel__conversation',
         {
-          // This onupdate hook automatically scrolls to the bottom
-          // whenever the messages are updated.
           onupdate: (vnode: m.VnodeDOM) => {
             const element = vnode.dom as HTMLElement;
             element.scrollTop = element.scrollHeight;
           },
         },
-        // Map through messages and apply a class based on the role for styling
         this.messages.map((msg) => {
-          if (!msg.text && msg.role !== 'spacer') return null; // Don't render empty messages
+          if (!msg.text && msg.role !== 'spacer') return null;
           let role = 'other';
           switch (msg.role) {
             case 'ai':
@@ -202,6 +179,18 @@ export class ChatPage implements m.ClassComponent<ChatPageAttrs> {
             : 'Ask me about your trace...',
           disabled: this.isLoading,
         }),
+
+        this.showTokens.get()
+          ? [
+              m('.pf-ai-chat-panel__tokens', [
+                m('div.pf-ai-chat-panel__tokens__label', 'Tokens'),
+                m(
+                  'div.pf-ai-chat-panel__tokens__count',
+                  this.usage?.totalTokenCount ?? '--',
+                ),
+              ]),
+            ]
+          : [],
 
         m(Button, {
           icon: 'arrow_forward',

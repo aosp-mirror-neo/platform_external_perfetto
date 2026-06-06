@@ -32,6 +32,7 @@
 #include "src/trace_processor/importers/common/flow_tracker.h"
 #include "src/trace_processor/importers/common/process_tracker.h"
 #include "src/trace_processor/importers/common/slice_tracker.h"
+#include "src/trace_processor/importers/common/stats_tracker.h"
 #include "src/trace_processor/importers/common/track_compressor.h"
 #include "src/trace_processor/importers/common/tracks.h"
 #include "src/trace_processor/importers/common/tracks_common.h"
@@ -72,6 +73,8 @@ StringId JankTypeBitmaskToStringId(TraceProcessorContext* context,
     jank_reasons.emplace_back("SurfaceFlinger GPU Deadline Missed");
   if (jank_type & FrameTimelineEvent::JANK_APP_DEADLINE_MISSED)
     jank_reasons.emplace_back("App Deadline Missed");
+  if (jank_type & FrameTimelineEvent::JANK_APP_RESYNCED_JITTER)
+    jank_reasons.emplace_back("App Resynced Jitter");
   if (jank_type & FrameTimelineEvent::JANK_BUFFER_STUFFING)
     jank_reasons.emplace_back("Buffer Stuffing");
   if (jank_type & FrameTimelineEvent::JANK_UNKNOWN)
@@ -80,6 +83,15 @@ StringId JankTypeBitmaskToStringId(TraceProcessorContext* context,
     jank_reasons.emplace_back("SurfaceFlinger Stuffing");
   if (jank_type & FrameTimelineEvent::JANK_DROPPED)
     jank_reasons.emplace_back("Dropped Frame");
+  if (jank_type & FrameTimelineEvent::JANK_NON_ANIMATING)
+    jank_reasons.emplace_back("Non Animating");
+  if (jank_type & FrameTimelineEvent::JANK_DISPLAY_NOT_ON)
+    jank_reasons.emplace_back("Display not ON");
+  if (jank_type & FrameTimelineEvent::JANK_DISPLAY_MODE_CHANGE_IN_PROGRESS)
+    jank_reasons.emplace_back("ModeChange in progress");
+  if (jank_type &
+      FrameTimelineEvent::JANK_DISPLAY_POWER_MODE_CHANGE_IN_PROGRESS)
+    jank_reasons.emplace_back("PowerModeChange in progress");
 
   std::string jank_str(
       std::accumulate(jank_reasons.begin(), jank_reasons.end(), std::string(),
@@ -91,6 +103,8 @@ StringId JankTypeBitmaskToStringId(TraceProcessorContext* context,
 
 bool DisplayFrameJanky(int32_t jank_type) {
   if (jank_type == FrameTimelineEvent::JANK_UNSPECIFIED ||
+      jank_type == FrameTimelineEvent::JANK_NON_ANIMATING ||
+      jank_type == FrameTimelineEvent::JANK_DISPLAY_NOT_ON ||
       jank_type == FrameTimelineEvent::JANK_NONE)
     return false;
 
@@ -105,11 +119,14 @@ bool DisplayFrameJanky(int32_t jank_type) {
 
 bool SurfaceFrameJanky(int32_t jank_type) {
   if (jank_type == FrameTimelineEvent::JANK_UNSPECIFIED ||
-      jank_type == FrameTimelineEvent::JANK_NONE)
+      jank_type == FrameTimelineEvent::JANK_NONE ||
+      jank_type == FrameTimelineEvent::JANK_NON_ANIMATING ||
+      jank_type == FrameTimelineEvent::JANK_DISPLAY_NOT_ON)
     return false;
 
   int32_t surface_frame_jank_bitmask =
       FrameTimelineEvent::JANK_APP_DEADLINE_MISSED |
+      FrameTimelineEvent ::JANK_APP_RESYNCED_JITTER |
       FrameTimelineEvent::JANK_UNKNOWN;
   return (jank_type & surface_frame_jank_bitmask) != 0;
 }
@@ -119,7 +136,8 @@ bool ValidatePredictionType(TraceProcessorContext* context,
   if (prediction_type >= FrameTimelineEvent::PREDICTION_VALID /*1*/ &&
       prediction_type <= FrameTimelineEvent::PREDICTION_UNKNOWN /*3*/)
     return true;
-  context->storage->IncrementStats(stats::frame_timeline_event_parser_errors);
+  context->stats_tracker->IncrementStats(
+      stats::frame_timeline_event_parser_errors);
   return false;
 }
 
@@ -127,7 +145,8 @@ bool ValidatePresentType(TraceProcessorContext* context, int32_t present_type) {
   if (present_type >= FrameTimelineEvent::PRESENT_ON_TIME /*1*/ &&
       present_type <= FrameTimelineEvent::PRESENT_UNKNOWN /*5*/)
     return true;
-  context->storage->IncrementStats(stats::frame_timeline_event_parser_errors);
+  context->stats_tracker->IncrementStats(
+      stats::frame_timeline_event_parser_errors);
   return false;
 }
 
@@ -169,6 +188,7 @@ FrameTimelineEventParser::FrameTimelineEventParser(
                "Dropped Frame") /* PRESENT_DROPPED */,
            context->storage->InternString(
                "Unknown Present") /* PRESENT_UNKNOWN */}},
+      present_type_experimental_ids_(present_type_ids_),
       prediction_type_ids_{
           {context->storage->InternString(
                "Unspecified Prediction") /* PREDICTION_UNSPECIFIED */,
@@ -182,20 +202,48 @@ FrameTimelineEventParser::FrameTimelineEventParser(
                                context->storage->InternString("None"),
                                context->storage->InternString("Partial"),
                                context->storage->InternString("Full")}},
+      latched_fence_state_ids_{
+          {context->storage->InternString("Unknown"),
+           context->storage->InternString("Latched Signaled"),
+           context->storage->InternString("Latched Unsignaled"),
+           context->storage->InternString("Delayed Latch Fence Unsignaled")}},
       surface_frame_token_id_(
           context->storage->InternString("Surface frame token")),
       display_frame_token_id_(
           context->storage->InternString("Display frame token")),
+      animation_time_millis_id_(
+          context->storage->InternString("Animation Time (ms)")),
+      present_delay_millis_id_(
+          context->storage->InternString("Present Delay (ms)")),
+      vsync_resynced_jitter_millis_id_(
+          context->storage->InternString("Vsync Resynced Jitter (ms)")),
       present_type_id_(context->storage->InternString("Present type")),
+      present_type_experimental_id_(
+          context->storage->InternString("Present type (experimental)")),
       on_time_finish_id_(context->storage->InternString("On time finish")),
       gpu_composition_id_(context->storage->InternString("GPU composition")),
       jank_type_id_(context->storage->InternString("Jank type")),
+      jank_type_experimental_id_(
+          context->storage->InternString("Jank type (experimental)")),
       jank_severity_type_id_(
           context->storage->InternString("Jank severity type")),
+      jank_severity_score_id_(
+          context->storage->InternString("Jank Severity Score")),
+      jank_debug_metadata_id_(
+          context->storage->InternString("Jank Metadata (debugging only)")),
       layer_name_id_(context->storage->InternString("Layer name")),
       prediction_type_id_(context->storage->InternString("Prediction type")),
       jank_tag_id_(context->storage->InternString("Jank tag")),
+      jank_tag_experimental_id_(
+          context->storage->InternString("Jank tag (experimental)")),
       is_buffer_id_(context->storage->InternString("Is Buffer?")),
+      latched_unsignaled_count_id_(
+          context->storage->InternString("Latched unsignaled count")),
+      addressable_unsignaled_latch_count_id_(
+          context->storage->InternString("Addressable unsignaled latch count")),
+      latched_fence_state_id_(
+          context->storage->InternString("Latched fence state")),
+      jank_tag_unspecified_id_(context->storage->InternString("Unspecified")),
       jank_tag_none_id_(context->storage->InternString("No Jank")),
       jank_tag_self_id_(context->storage->InternString("Self Jank")),
       jank_tag_other_id_(context->storage->InternString("Other Jank")),
@@ -203,14 +251,16 @@ FrameTimelineEventParser::FrameTimelineEventParser(
       jank_tag_buffer_stuffing_id_(
           context->storage->InternString("Buffer Stuffing")),
       jank_tag_sf_stuffing_id_(
-          context->storage->InternString("SurfaceFlinger Stuffing")) {}
+          context->storage->InternString("SurfaceFlinger Stuffing")),
+      jank_tag_none_perceivable_id_(
+          context->storage->InternString("Non-perceivable Jank")) {}
 
 void FrameTimelineEventParser::ParseExpectedDisplayFrameStart(int64_t timestamp,
                                                               ConstBytes blob) {
   ExpectedDisplayFrameStartDecoder event(blob);
 
   if (!event.has_cookie() || !event.has_token() || !event.has_pid()) {
-    context_->storage->IncrementStats(
+    context_->stats_tracker->IncrementStats(
         stats::frame_timeline_event_parser_errors);
     return;
   }
@@ -232,18 +282,45 @@ void FrameTimelineEventParser::ParseExpectedDisplayFrameStart(int64_t timestamp,
       });
 }
 
+StringId FrameTimelineEventParser::CalculateDisplayFrameJankTag(
+    int32_t jank_type) {
+  StringId jank_tag;
+  if (jank_type == FrameTimelineEvent::JANK_UNSPECIFIED) {
+    jank_tag = jank_tag_unspecified_id_;
+  } else if (DisplayFrameJanky(jank_type)) {
+    jank_tag = jank_tag_self_id_;
+  } else if (jank_type == FrameTimelineEvent::JANK_SF_STUFFING) {
+    jank_tag = jank_tag_sf_stuffing_id_;
+  } else if (jank_type == FrameTimelineEvent::JANK_DROPPED) {
+    jank_tag = jank_tag_dropped_id_;
+  } else if (jank_type == FrameTimelineEvent::JANK_NON_ANIMATING ||
+             jank_type == FrameTimelineEvent::JANK_DISPLAY_NOT_ON ||
+             jank_type == FrameTimelineEvent::
+                              JANK_DISPLAY_POWER_MODE_CHANGE_IN_PROGRESS) {
+    jank_tag = jank_tag_none_perceivable_id_;
+  } else {
+    jank_tag = jank_tag_none_id_;
+  }
+
+  return jank_tag;
+}
+
 void FrameTimelineEventParser::ParseActualDisplayFrameStart(int64_t timestamp,
                                                             ConstBytes blob) {
   ActualDisplayFrameStartDecoder event(blob);
 
   if (!event.has_cookie() || !event.has_token() || !event.has_pid()) {
-    context_->storage->IncrementStats(
+    context_->stats_tracker->IncrementStats(
         stats::frame_timeline_event_parser_errors);
     return;
   }
 
   int64_t cookie = event.cookie();
   int64_t token = event.token();
+  double jank_severity_score = static_cast<double>(event.jank_severity_score());
+  double jank_debug_metadata = static_cast<double>(event.jank_debug_metadata());
+  double present_delay_millis =
+      static_cast<double>(event.present_delay_millis());
   StringId name_id =
       context_->storage->InternString(base::StringView(std::to_string(token)));
   UniquePid upid = context_->process_tracker->GetOrCreateProcess(
@@ -260,8 +337,21 @@ void FrameTimelineEventParser::ParseActualDisplayFrameStart(int64_t timestamp,
     present_type = present_type_ids_[static_cast<size_t>(event.present_type())];
   }
 
+  // parse present type experimental
+  StringId present_type_experimental = present_type_experimental_ids_[0];
+  if (event.has_present_type_experimental() &&
+      ValidatePresentType(context_, event.present_type_experimental())) {
+    present_type_experimental =
+        present_type_experimental_ids_[static_cast<size_t>(
+            event.present_type_experimental())];
+  }
+
   // parse jank type
   StringId jank_type = JankTypeBitmaskToStringId(context_, event.jank_type());
+
+  // parse jank type experimental
+  StringId jank_type_experimental =
+      JankTypeBitmaskToStringId(context_, event.jank_type_experimental());
 
   // parse jank severity type
   StringId jank_severity_type;
@@ -284,32 +374,46 @@ void FrameTimelineEventParser::ParseActualDisplayFrameStart(int64_t timestamp,
         prediction_type_ids_[static_cast<size_t>(event.prediction_type())];
   }
 
-  StringId jank_tag;
-  if (DisplayFrameJanky(event.jank_type())) {
-    jank_tag = jank_tag_self_id_;
-  } else if (event.jank_type() == FrameTimelineEvent::JANK_SF_STUFFING) {
-    jank_tag = jank_tag_sf_stuffing_id_;
-  } else if (event.jank_type() == FrameTimelineEvent::JANK_DROPPED) {
-    jank_tag = jank_tag_dropped_id_;
-  } else {
-    jank_tag = jank_tag_none_id_;
-  }
+  const StringId jank_tag = CalculateDisplayFrameJankTag(event.jank_type());
+  const StringId jank_tag_experimental =
+      CalculateDisplayFrameJankTag(event.jank_type_experimental());
 
   std::optional<SliceId> opt_slice_id = context_->slice_tracker->Begin(
       timestamp, track_id, kNullStringId, name_id,
       [&](ArgsTracker::BoundInserter* inserter) {
         inserter->AddArg(display_frame_token_id_, Variadic::Integer(token));
+        inserter->AddArg(present_delay_millis_id_,
+                         Variadic::Real(present_delay_millis));
         inserter->AddArg(present_type_id_, Variadic::String(present_type));
+        inserter->AddArg(present_type_experimental_id_,
+                         Variadic::String(present_type_experimental));
         inserter->AddArg(on_time_finish_id_,
                          Variadic::Integer(event.on_time_finish()));
         inserter->AddArg(gpu_composition_id_,
                          Variadic::Integer(event.gpu_composition()));
         inserter->AddArg(jank_type_id_, Variadic::String(jank_type));
+        inserter->AddArg(jank_type_experimental_id_,
+                         Variadic::String(jank_type_experimental));
         inserter->AddArg(jank_severity_type_id_,
                          Variadic::String(jank_severity_type));
+        inserter->AddArg(jank_severity_score_id_,
+                         Variadic::Real(jank_severity_score));
         inserter->AddArg(prediction_type_id_,
                          Variadic::String(prediction_type));
         inserter->AddArg(jank_tag_id_, Variadic::String(jank_tag));
+        inserter->AddArg(jank_tag_experimental_id_,
+                         Variadic::String(jank_tag_experimental));
+        inserter->AddArg(jank_debug_metadata_id_,
+                         Variadic::Real(jank_debug_metadata));
+        if (event.has_latched_unsignaled_count()) {
+          inserter->AddArg(latched_unsignaled_count_id_,
+                           Variadic::Integer(event.latched_unsignaled_count()));
+        }
+        if (event.has_addressable_unsignaled_latch_count()) {
+          inserter->AddArg(
+              addressable_unsignaled_latch_count_id_,
+              Variadic::Integer(event.addressable_unsignaled_latch_count()));
+        }
       });
 
   // SurfaceFrames will always be parsed before the matching DisplayFrame
@@ -334,7 +438,7 @@ void FrameTimelineEventParser::ParseExpectedSurfaceFrameStart(int64_t timestamp,
 
   if (!event.has_cookie() || !event.has_token() ||
       !event.has_display_frame_token() || !event.has_pid()) {
-    context_->storage->IncrementStats(
+    context_->stats_tracker->IncrementStats(
         stats::frame_timeline_event_parser_errors);
     return;
   }
@@ -379,13 +483,42 @@ void FrameTimelineEventParser::ParseExpectedSurfaceFrameStart(int64_t timestamp,
       });
 }
 
+StringId FrameTimelineEventParser::CalculateSurfaceFrameJankTag(
+    int32_t jank_type,
+    std::optional<int32_t> present_type_opt) {
+  StringId jank_tag;
+  if (jank_type == FrameTimelineEvent::JANK_UNSPECIFIED) {
+    jank_tag = jank_tag_unspecified_id_;
+  } else if (SurfaceFrameJanky(jank_type)) {
+    jank_tag = jank_tag_self_id_;
+  } else if (DisplayFrameJanky(jank_type)) {
+    jank_tag = jank_tag_other_id_;
+  } else if (jank_type == FrameTimelineEvent::JANK_BUFFER_STUFFING) {
+    jank_tag = jank_tag_buffer_stuffing_id_;
+  } else if (jank_type == FrameTimelineEvent::JANK_SF_STUFFING) {
+    jank_tag = jank_tag_sf_stuffing_id_;
+  } else if (present_type_opt.has_value() &&
+             *present_type_opt == FrameTimelineEvent::PRESENT_DROPPED) {
+    jank_tag = jank_tag_dropped_id_;
+  } else if (jank_type == FrameTimelineEvent::JANK_NON_ANIMATING ||
+             jank_type == FrameTimelineEvent::JANK_DISPLAY_NOT_ON ||
+             jank_type == FrameTimelineEvent::
+                              JANK_DISPLAY_POWER_MODE_CHANGE_IN_PROGRESS) {
+    jank_tag = jank_tag_none_perceivable_id_;
+  } else {
+    jank_tag = jank_tag_none_id_;
+  }
+
+  return jank_tag;
+}
+
 void FrameTimelineEventParser::ParseActualSurfaceFrameStart(int64_t timestamp,
                                                             ConstBytes blob) {
   ActualSurfaceFrameStartDecoder event(blob);
 
   if (!event.has_cookie() || !event.has_token() ||
       !event.has_display_frame_token() || !event.has_pid()) {
-    context_->storage->IncrementStats(
+    context_->stats_tracker->IncrementStats(
         stats::frame_timeline_event_parser_errors);
     return;
   }
@@ -393,6 +526,14 @@ void FrameTimelineEventParser::ParseActualSurfaceFrameStart(int64_t timestamp,
   int64_t cookie = event.cookie();
   int64_t token = event.token();
   int64_t display_frame_token = event.display_frame_token();
+  double jank_severity_score = static_cast<double>(event.jank_severity_score());
+  double jank_debug_metadata = static_cast<double>(event.jank_debug_metadata());
+  double animation_time_millis =
+      static_cast<double>(event.animation_time_millis());
+  double present_delay_millis =
+      static_cast<double>(event.present_delay_millis());
+  double vsync_resynced_jitter_millis =
+      static_cast<double>(event.vsync_resynced_jitter_millis());
   UniquePid upid = context_->process_tracker->GetOrCreateProcess(
       static_cast<uint32_t>(event.pid()));
   cookie_map_[cookie] = std::make_pair(upid, TrackType::kActual);
@@ -416,8 +557,23 @@ void FrameTimelineEventParser::ParseActualSurfaceFrameStart(int64_t timestamp,
     present_type = present_type_ids_[static_cast<size_t>(event.present_type())];
   }
 
+  // parse present type experimental
+  StringId present_type_experimental = present_type_experimental_ids_[0];
+  bool present_type_experimental_validated = false;
+  if (event.has_present_type_experimental() &&
+      ValidatePresentType(context_, event.present_type_experimental())) {
+    present_type_experimental_validated = true;
+    present_type_experimental =
+        present_type_experimental_ids_[static_cast<size_t>(
+            event.present_type_experimental())];
+  }
+
   // parse jank type
   StringId jank_type = JankTypeBitmaskToStringId(context_, event.jank_type());
+
+  // parse jank type experimental
+  StringId jank_type_experimental =
+      JankTypeBitmaskToStringId(context_, event.jank_type_experimental());
 
   // parse jank severity type
   StringId jank_severity_type;
@@ -440,19 +596,16 @@ void FrameTimelineEventParser::ParseActualSurfaceFrameStart(int64_t timestamp,
         prediction_type_ids_[static_cast<size_t>(event.prediction_type())];
   }
 
-  StringId jank_tag;
-  if (SurfaceFrameJanky(event.jank_type())) {
-    jank_tag = jank_tag_self_id_;
-  } else if (DisplayFrameJanky(event.jank_type())) {
-    jank_tag = jank_tag_other_id_;
-  } else if (event.jank_type() == FrameTimelineEvent::JANK_BUFFER_STUFFING) {
-    jank_tag = jank_tag_buffer_stuffing_id_;
-  } else if (present_type_validated &&
-             event.present_type() == FrameTimelineEvent::PRESENT_DROPPED) {
-    jank_tag = jank_tag_dropped_id_;
-  } else {
-    jank_tag = jank_tag_none_id_;
-  }
+  const StringId jank_tag = CalculateSurfaceFrameJankTag(
+      event.jank_type(), present_type_validated
+                             ? std::make_optional(event.present_type())
+                             : std::nullopt);
+  const StringId jank_tag_experimental = CalculateSurfaceFrameJankTag(
+      event.jank_type_experimental(),
+      present_type_experimental_validated
+          ? std::make_optional(event.present_type_experimental())
+          : std::nullopt);
+
   StringId is_buffer = context_->storage->InternString("Unspecified");
   if (event.has_is_buffer()) {
     if (event.is_buffer()) {
@@ -468,19 +621,43 @@ void FrameTimelineEventParser::ParseActualSurfaceFrameStart(int64_t timestamp,
         inserter->AddArg(surface_frame_token_id_, Variadic::Integer(token));
         inserter->AddArg(display_frame_token_id_,
                          Variadic::Integer(display_frame_token));
+        if (event.has_animation_time_millis()) {
+          inserter->AddArg(animation_time_millis_id_,
+                           Variadic::Real(animation_time_millis));
+        }
+        inserter->AddArg(present_delay_millis_id_,
+                         Variadic::Real(present_delay_millis));
+        inserter->AddArg(vsync_resynced_jitter_millis_id_,
+                         Variadic::Real(vsync_resynced_jitter_millis));
         inserter->AddArg(layer_name_id_, Variadic::String(layer_name_id));
         inserter->AddArg(present_type_id_, Variadic::String(present_type));
+        inserter->AddArg(present_type_experimental_id_,
+                         Variadic::String(present_type_experimental));
         inserter->AddArg(on_time_finish_id_,
                          Variadic::Integer(event.on_time_finish()));
         inserter->AddArg(gpu_composition_id_,
                          Variadic::Integer(event.gpu_composition()));
         inserter->AddArg(jank_type_id_, Variadic::String(jank_type));
+        inserter->AddArg(jank_type_experimental_id_,
+                         Variadic::String(jank_type_experimental));
         inserter->AddArg(jank_severity_type_id_,
                          Variadic::String(jank_severity_type));
+        inserter->AddArg(jank_severity_score_id_,
+                         Variadic::Real(jank_severity_score));
         inserter->AddArg(prediction_type_id_,
                          Variadic::String(prediction_type));
         inserter->AddArg(jank_tag_id_, Variadic::String(jank_tag));
+        inserter->AddArg(jank_tag_experimental_id_,
+                         Variadic::String(jank_tag_experimental));
         inserter->AddArg(is_buffer_id_, Variadic::String(is_buffer));
+        inserter->AddArg(jank_debug_metadata_id_,
+                         Variadic::Real(jank_debug_metadata));
+        if (event.has_latched_fence_state()) {
+          inserter->AddArg(
+              latched_fence_state_id_,
+              Variadic::String(latched_fence_state_ids_[static_cast<size_t>(
+                  event.latched_fence_state())]));
+        }
       });
 
   if (opt_slice_id) {
@@ -492,7 +669,7 @@ void FrameTimelineEventParser::ParseFrameEnd(int64_t timestamp,
                                              ConstBytes blob) {
   FrameEndDecoder event(blob);
   if (!event.has_cookie()) {
-    context_->storage->IncrementStats(
+    context_->stats_tracker->IncrementStats(
         stats::frame_timeline_event_parser_errors);
     return;
   }
@@ -500,7 +677,8 @@ void FrameTimelineEventParser::ParseFrameEnd(int64_t timestamp,
   int64_t cookie = event.cookie();
   auto* it = cookie_map_.Find(cookie);
   if (!it) {
-    context_->storage->IncrementStats(stats::frame_timeline_unpaired_end_event);
+    context_->stats_tracker->IncrementStats(
+        stats::frame_timeline_unpaired_end_event);
     return;
   }
   TrackId track_id;
@@ -524,10 +702,10 @@ void FrameTimelineEventParser::ParseFrameTimelineEvent(int64_t timestamp,
 
   // Due to platform bugs, negative timestamps can creep into into traces.
   // Ensure that it doesn't make it into the tables.
-  // TODO(mayzner): remove the negative check once we have some logic handling
+  // TODO(lalitm): remove the negative check once we have some logic handling
   // this at the sorter level.
   if (timestamp < 0 || IsBadTimestamp(timestamp)) {
-    context_->storage->IncrementStats(
+    context_->stats_tracker->IncrementStats(
         stats::frame_timeline_event_parser_errors);
     return;
   }
@@ -547,7 +725,7 @@ void FrameTimelineEventParser::ParseFrameTimelineEvent(int64_t timestamp,
   } else if (frame_event.has_frame_end()) {
     ParseFrameEnd(timestamp, frame_event.frame_end());
   } else {
-    context_->storage->IncrementStats(
+    context_->stats_tracker->IncrementStats(
         stats::frame_timeline_event_parser_errors);
   }
 }

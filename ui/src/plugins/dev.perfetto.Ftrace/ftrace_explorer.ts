@@ -13,58 +13,75 @@
 // limitations under the License.
 
 import m from 'mithril';
-import {AsyncLimiter} from '../../base/async_limiter';
-import {Monitor} from '../../base/monitor';
-import {Store} from '../../base/store';
-import {time, Time} from '../../base/time';
+import {SerialTaskQueue, QuerySlot} from '../../base/query_slot';
+import type {Store} from '../../base/store';
+import {type time, Time} from '../../base/time';
 import {materialColorScheme} from '../../components/colorizer';
 import {Timestamp} from '../../components/widgets/timestamp';
-import {Trace} from '../../public/trace';
-import {Engine} from '../../trace_processor/engine';
+import type {Trace} from '../../public/trace';
+import type {Engine} from '../../trace_processor/engine';
 import {LONG, NUM, STR, STR_NULL} from '../../trace_processor/query_result';
 import {Button} from '../../widgets/button';
 import {DetailsShell} from '../../widgets/details_shell';
 import {
-  MultiSelectDiff,
-  MultiSelectOption,
+  type MultiSelectDiff,
+  type MultiSelectOption,
   PopupMultiSelect,
 } from '../../widgets/multiselect';
 import {PopupPosition} from '../../widgets/popup';
-import {VirtualTable, VirtualTableRow} from '../../widgets/virtual_table';
-import {FtraceFilter, FtraceStat} from './common';
+import {
+  Grid,
+  type GridColumn,
+  GridHeaderCell,
+  GridCell,
+  type GridRow,
+} from '../../widgets/grid';
+import type {FtraceFilter, FtraceStat} from './common';
+import {Icons} from '../../base/semantic_icons';
+import type {Cpu} from '../../components/cpu';
+import {
+  DataGridExportButton,
+  type ExportFormat,
+} from '../../components/widgets/datagrid/export_button';
+import {
+  formatAsTSV,
+  formatAsJSON,
+  formatAsMarkdown,
+} from '../../components/widgets/datagrid/export_utils';
+import {MenuItem} from '../../widgets/menu';
 
-const ROW_H = 20;
+const ROW_H = 24;
 
 interface FtraceExplorerAttrs {
-  cache: FtraceExplorerCache;
-  filterStore: Store<FtraceFilter>;
-  trace: Trace;
+  readonly cache: FtraceExplorerCache;
+  readonly filterStore: Store<FtraceFilter>;
+  readonly trace: Trace;
 }
 
 interface FtraceEvent {
-  id: number;
-  ts: time;
-  name: string;
-  cpu: number;
-  thread: string | null;
-  process: string | null;
-  args: string;
+  readonly id: number;
+  readonly ts: time;
+  readonly name: string;
+  readonly cpu: number;
+  readonly thread: string | null;
+  readonly process: string | null;
+  readonly args: string;
 }
 
 interface FtracePanelData {
-  events: FtraceEvent[];
-  offset: number;
-  numEvents: number; // Number of events in the visible window
+  readonly events: FtraceEvent[];
+  readonly offset: number;
 }
 
 interface Pagination {
-  offset: number;
-  count: number;
+  readonly offset: number;
+  readonly count: number;
 }
 
 export interface FtraceExplorerCache {
   state: 'blank' | 'loading' | 'valid';
   counters: FtraceStat[];
+  cpus: Cpu[];
 }
 
 async function getFtraceCounters(engine: Engine): Promise<FtraceStat[]> {
@@ -72,10 +89,6 @@ async function getFtraceCounters(engine: Engine): Promise<FtraceStat[]> {
   // as it goes through every ftrace event which can be a lot on big traces.
   // Consider if we can have some different UX which avoids needing these
   // counts
-  // TODO(mayzner): the +name below is an awful hack to workaround
-  // extraordinarily slow sorting of strings. However, even with this hack,
-  // this is just a slow query. There are various ways we can improve this
-  // (e.g. with using the vtab_distinct APIs of SQLite).
   const result = await engine.query(`
     select
       name,
@@ -93,22 +106,19 @@ async function getFtraceCounters(engine: Engine): Promise<FtraceStat[]> {
 }
 
 export class FtraceExplorer implements m.ClassComponent<FtraceExplorerAttrs> {
+  private readonly trace: Trace;
   private pagination: Pagination = {
     offset: 0,
     count: 0,
   };
-  private readonly monitor: Monitor;
-  private readonly queryLimiter = new AsyncLimiter();
 
-  // A cache of the data we have most recently loaded from our store
-  private data?: FtracePanelData;
+  // Query slots for declarative data fetching
+  private readonly executor = new SerialTaskQueue();
+  private readonly countSlot = new QuerySlot<number>(this.executor);
+  private readonly eventsSlot = new QuerySlot<FtracePanelData>(this.executor);
 
   constructor({attrs}: m.CVnode<FtraceExplorerAttrs>) {
-    this.monitor = new Monitor([
-      () => attrs.trace.timeline.visibleWindow.toTimeSpan().start,
-      () => attrs.trace.timeline.visibleWindow.toTimeSpan().end,
-      () => attrs.filterStore.state,
-    ]);
+    this.trace = attrs.trace;
 
     if (attrs.cache.state === 'blank') {
       getFtraceCounters(attrs.trace.engine)
@@ -123,38 +133,76 @@ export class FtraceExplorer implements m.ClassComponent<FtraceExplorerAttrs> {
     }
   }
 
+  onremove() {
+    this.countSlot.dispose();
+    this.eventsSlot.dispose();
+  }
+
   view({attrs}: m.CVnode<FtraceExplorerAttrs>) {
-    this.monitor.ifStateChanged(() => {
-      this.reloadData(attrs);
+    const {start, end} = attrs.trace.timeline.visibleWindow.toTimeSpan();
+    const {excludeList, cpuFilter} = attrs.filterStore.state;
+    const pagination = this.pagination;
+    const engine = attrs.trace.engine;
+
+    // Count query - always fresh (no staleOn)
+    const {data: numEvents} = this.countSlot.use({
+      key: {viewport: {start, end}, excludeList, cpuFilter},
+      retainOn: ['viewport'],
+      queryFn: () =>
+        fetchFtraceEventCount(engine, start, end, excludeList, cpuFilter),
     });
+
+    // Events query - stale on pagination for smooth scrolling
+    const {data} = this.eventsSlot.use({
+      key: {viewport: {start, end}, excludeList, cpuFilter, pagination},
+      retainOn: ['pagination', 'viewport'],
+      queryFn: () =>
+        fetchFtraceEvents(
+          engine,
+          pagination.offset,
+          pagination.count,
+          start,
+          end,
+          excludeList,
+          cpuFilter,
+        ),
+    });
+
+    const columns: GridColumn[] = [
+      {key: 'id', header: m(GridHeaderCell, 'ID')},
+      {key: 'timestamp', header: m(GridHeaderCell, 'Timestamp')},
+      {key: 'name', header: m(GridHeaderCell, 'Name')},
+      {key: 'cpu', header: m(GridHeaderCell, 'CPU')},
+      {key: 'process', header: m(GridHeaderCell, 'Process')},
+      {key: 'args', header: m(GridHeaderCell, 'Args')},
+    ];
 
     return m(
       DetailsShell,
       {
-        title: this.renderTitle(),
+        title: `Ftrace Events (${numEvents ?? '...'})`,
         buttons: this.renderFilterPanel(attrs),
-        fillParent: true,
+        fillHeight: true,
       },
-      m(VirtualTable, {
+      m(Grid, {
         className: 'pf-ftrace-explorer',
-        columns: [
-          {header: 'ID', width: '5em'},
-          {header: 'Timestamp', width: '13em'},
-          {header: 'Name', width: '24em'},
-          {header: 'CPU', width: '3em'},
-          {header: 'Process', width: '24em'},
-          {header: 'Args', width: '200em'},
-        ],
-        firstRowOffset: this.data?.offset ?? 0,
-        numRows: this.data?.numEvents ?? 0,
-        rowHeight: ROW_H,
-        rows: this.renderData(),
-        onReload: (offset, count) => {
-          this.pagination = {offset, count};
-          this.reloadData(attrs);
+        columns,
+        rowData: {
+          data: this.renderData(data),
+          total: numEvents ?? 0,
+          offset: data?.offset ?? 0,
+          onLoadData: (offset, count) => {
+            this.pagination = {offset, count};
+          },
         },
-        onRowHover: (id) => {
-          const event = this.data?.events.find((event) => event.id === id);
+        virtualization: {
+          rowHeightPx: ROW_H,
+        },
+        fillHeight: true,
+        onRowHover: (rowIndex) => {
+          // Calculate the actual row index from virtualization offset
+          const actualIndex = rowIndex - (data?.offset ?? 0);
+          const event = data?.events[actualIndex];
           if (event) {
             attrs.trace.timeline.hoverCursorTimestamp = event.ts;
           }
@@ -166,79 +214,100 @@ export class FtraceExplorer implements m.ClassComponent<FtraceExplorerAttrs> {
     );
   }
 
-  private reloadData(attrs: FtraceExplorerAttrs): void {
-    this.queryLimiter.schedule(async () => {
-      this.data = await lookupFtraceEvents(
-        attrs.trace,
-        this.pagination.offset,
-        this.pagination.count,
-        attrs.filterStore.state,
-      );
-    });
-  }
-
-  private renderData(): VirtualTableRow[] {
-    if (!this.data) {
+  private renderData(
+    data: FtracePanelData | undefined,
+  ): ReadonlyArray<GridRow> {
+    if (!data) {
       return [];
     }
 
-    return this.data.events.map((event) => {
+    return data.events.map((event) => {
       const {ts, name, cpu, process, args, id} = event;
-      const timestamp = m(Timestamp, {ts});
       const color = materialColorScheme(name).base.cssString;
 
-      return {
-        id,
-        cells: [
-          id,
-          timestamp,
+      return [
+        m(GridCell, {align: 'right'}, id),
+        m(
+          GridCell,
+          {
+            menuItems: m(MenuItem, {
+              label: 'Go to event on timeline',
+              icon: Icons.UpdateSelection,
+              onclick: () => {
+                this.trace.selection.selectSqlEvent('ftrace_event', id, {
+                  scrollToSelection: true,
+                  switchToCurrentSelectionTab: true,
+                });
+              },
+            }),
+          },
+          m(Timestamp, {trace: this.trace, ts}),
+        ),
+        m(
+          GridCell,
           m(
             '.pf-ftrace-namebox',
             m('.pf-ftrace-colorbox', {style: {background: color}}),
             name,
           ),
-          cpu,
-          process,
-          args,
-        ],
-      };
+        ),
+        m(GridCell, {align: 'right'}, cpu),
+        m(GridCell, process ?? ''),
+        m(GridCell, args),
+      ];
     });
   }
 
-  private renderTitle() {
-    if (this.data) {
-      const {numEvents} = this.data;
-      return `Ftrace Events (${numEvents})`;
-    } else {
-      return 'Ftrace Events';
-    }
-  }
-
   private renderFilterPanel(attrs: FtraceExplorerAttrs) {
+    const {excludeList, cpuFilter} = attrs.filterStore.state;
+
+    const cpuOptions: MultiSelectOption[] = attrs.cache.cpus.map((cpu) => ({
+      id: String(cpu.cpu),
+      name: cpu.toString(),
+      checked: !cpuFilter.includes(cpu.cpu),
+    }));
+
+    const cpuFilterButton = m(PopupMultiSelect, {
+      label: 'CPU',
+      icon: 'memory',
+      position: PopupPosition.Top,
+      options: cpuOptions,
+      onChange: (diffs: MultiSelectDiff[]) => {
+        const newSet = new Set<number>(cpuFilter);
+        diffs.forEach(({checked, id}) => {
+          const cpu = Number(id);
+          if (checked) {
+            newSet.delete(cpu);
+          } else {
+            newSet.add(cpu);
+          }
+        });
+        attrs.filterStore.edit((draft) => {
+          draft.cpuFilter = Array.from(newSet);
+        });
+      },
+    });
+
     if (attrs.cache.state !== 'valid') {
-      return m(Button, {
-        label: 'Filter',
-        disabled: true,
-        loading: true,
-      });
+      return [
+        cpuFilterButton,
+        m(Button, {label: 'Events', disabled: true, loading: true}),
+      ];
     }
 
-    const excludeList = attrs.filterStore.state.excludeList;
-    const options: MultiSelectOption[] = attrs.cache.counters.map(
-      ({name, count}) => {
-        return {
-          id: name,
-          name: `${name} (${count})`,
-          checked: !excludeList.some((excluded: string) => excluded === name),
-        };
-      },
+    const eventOptions: MultiSelectOption[] = attrs.cache.counters.map(
+      ({name, count}) => ({
+        id: name,
+        name: `${name} (${count})`,
+        checked: !excludeList.some((excluded: string) => excluded === name),
+      }),
     );
 
-    return m(PopupMultiSelect, {
-      label: 'Filter',
-      icon: 'filter_list_alt',
-      popupPosition: PopupPosition.Top,
-      options,
+    const eventFilterButton = m(PopupMultiSelect, {
+      label: 'Events',
+      icon: Icons.Filter,
+      position: PopupPosition.Top,
+      options: eventOptions,
       onChange: (diffs: MultiSelectDiff[]) => {
         const newList = new Set<string>(excludeList);
         diffs.forEach(({checked, id}) => {
@@ -253,35 +322,82 @@ export class FtraceExplorer implements m.ClassComponent<FtraceExplorerAttrs> {
         });
       },
     });
+
+    const onExportData = async (format: ExportFormat): Promise<string> => {
+      const {start, end} = attrs.trace.timeline.visibleWindow.toTimeSpan();
+      const events = await fetchAllFtraceEvents(
+        attrs.trace.engine,
+        start,
+        end,
+        excludeList,
+        cpuFilter,
+      );
+      const columns = ['id', 'ts', 'name', 'cpu', 'process', 'args'];
+      const columnNames: Record<string, string> = {
+        id: 'ID',
+        ts: 'Timestamp',
+        name: 'Name',
+        cpu: 'CPU',
+        process: 'Process',
+        args: 'Args',
+      };
+      const rows = events.map((e: FtraceEvent) => ({
+        id: String(e.id),
+        ts: String(e.ts),
+        name: e.name,
+        cpu: String(e.cpu),
+        process: e.process ?? '',
+        args: e.args,
+      }));
+      if (format === 'tsv') return formatAsTSV(columns, columnNames, rows);
+      if (format === 'json') return formatAsJSON(columns, columnNames, rows);
+      return formatAsMarkdown(columns, columnNames, rows);
+    };
+
+    return [
+      cpuFilterButton,
+      eventFilterButton,
+      m(DataGridExportButton, {onExportData}),
+    ];
   }
 }
 
-async function lookupFtraceEvents(
-  trace: Trace,
-  offset: number,
-  count: number,
-  filter: FtraceFilter,
-): Promise<FtracePanelData> {
-  const {start, end} = trace.timeline.visibleWindow.toTimeSpan();
-
-  const excludeList = filter.excludeList;
+async function fetchFtraceEventCount(
+  engine: Engine,
+  start: time,
+  end: time,
+  excludeList: ReadonlyArray<string>,
+  cpuFilter: ReadonlyArray<number>,
+): Promise<number> {
   const excludeListSql = excludeList.map((s) => `'${s}'`).join(',');
+  const cpuFilterSql = cpuFilter.join(',');
 
-  // TODO(stevegolton): This query can be slow when traces are huge.
-  // The number of events is only used for correctly sizing the panel's
-  // scroll container so that the scrollbar works as if the panel were fully
-  // populated.
-  // Perhaps we could work out some UX that doesn't need this.
-  let queryRes = await trace.engine.query(`
+  const queryRes = await engine.query(`
     select count(id) as numEvents
     from ftrace_event
     where
       ftrace_event.name not in (${excludeListSql}) and
+      ${cpuFilterSql.length > 0 ? `ftrace_event.cpu not in (${cpuFilterSql}) and` : ''}
       ts >= ${start} and ts <= ${end}
     `);
-  const {numEvents} = queryRes.firstRow({numEvents: NUM});
+  return queryRes.firstRow({numEvents: NUM}).numEvents;
+}
 
-  queryRes = await trace.engine.query(`
+async function queryFtraceEvents(
+  engine: Engine,
+  start: time,
+  end: time,
+  excludeList: ReadonlyArray<string>,
+  cpuFilter: ReadonlyArray<number>,
+  pagination?: {offset: number; count: number},
+): Promise<FtraceEvent[]> {
+  const excludeListSql = excludeList.map((s) => `'${s}'`).join(',');
+  const cpuFilterSql = cpuFilter.join(',');
+  const limitClause = pagination
+    ? `limit ${pagination.count} offset ${pagination.offset}`
+    : '';
+
+  const queryRes = await engine.query(`
     select
       ftrace_event.id as id,
       ftrace_event.ts as ts,
@@ -295,9 +411,10 @@ async function lookupFtraceEvents(
     left join process on thread.upid = process.upid
     where
       ftrace_event.name not in (${excludeListSql}) and
+      ${cpuFilterSql.length > 0 ? `ftrace_event.cpu not in (${cpuFilterSql}) and` : ''}
       ts >= ${start} and ts <= ${end}
     order by id
-    limit ${count} offset ${offset};`);
+    ${limitClause};`);
   const events: FtraceEvent[] = [];
   const it = queryRes.iter({
     id: NUM,
@@ -308,7 +425,7 @@ async function lookupFtraceEvents(
     process: STR_NULL,
     args: STR,
   });
-  for (let row = 0; it.valid(); it.next(), row++) {
+  for (; it.valid(); it.next()) {
     events.push({
       id: it.id,
       ts: Time.fromRaw(it.ts),
@@ -319,5 +436,35 @@ async function lookupFtraceEvents(
       args: it.args,
     });
   }
-  return {events, offset, numEvents};
+  return events;
+}
+
+async function fetchFtraceEvents(
+  engine: Engine,
+  offset: number,
+  count: number,
+  start: time,
+  end: time,
+  excludeList: ReadonlyArray<string>,
+  cpuFilter: ReadonlyArray<number>,
+): Promise<FtracePanelData> {
+  const events = await queryFtraceEvents(
+    engine,
+    start,
+    end,
+    excludeList,
+    cpuFilter,
+    {offset, count},
+  );
+  return {events, offset};
+}
+
+async function fetchAllFtraceEvents(
+  engine: Engine,
+  start: time,
+  end: time,
+  excludeList: ReadonlyArray<string>,
+  cpuFilter: ReadonlyArray<number>,
+): Promise<FtraceEvent[]> {
+  return queryFtraceEvents(engine, start, end, excludeList, cpuFilter);
 }

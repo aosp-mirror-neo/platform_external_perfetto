@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import {test, Page} from '@playwright/test';
+import {test, type Page} from '@playwright/test';
 import {PerfettoTestHelper} from './perfetto_ui_test_helper';
 
 test.describe.configure({mode: 'serial'});
@@ -22,7 +22,7 @@ let page: Page;
 
 test.beforeAll(async ({browser}, _testInfo) => {
   // This trace is quite large, bump the timeout up a little
-  test.setTimeout(60_000);
+  test.slow();
   page = await browser.newPage();
   pth = new PerfettoTestHelper(page);
   await pth.openTraceFile('ui-funcgraph.pftrace');
@@ -40,14 +40,21 @@ test('cpu funcgraph', async () => {
     funcgraphGrp,
   );
   await funcgraph.scrollIntoViewIfNeeded();
-  await pth.waitForIdleAndScreenshot('cpu_funcgraph.png');
+  await pth.waitForIdleAndScreenshot('cpu_funcgraph.png', {
+    locator: page.locator('.pf-timeline-page__timeline'),
+  });
 });
 
 test('thread funcgraph', async () => {
   const grp = pth.locateTrack('iperf 3442');
   await grp.scrollIntoViewIfNeeded();
   await pth.toggleTrackGroup(grp);
-  const funcgraph = pth.locateTrack('iperf 3442/Funcgraph (3450)', grp);
+  const funcgraph = pth.locateTrack(
+    'iperf 3442/Funcgraph (3450) (funcgraph)',
+    grp,
+  );
   await funcgraph.scrollIntoViewIfNeeded();
-  await pth.waitForIdleAndScreenshot('thread_funcgraph.png');
+  await pth.waitForIdleAndScreenshot('thread_funcgraph.png', {
+    locator: page.locator('.pf-timeline-page__timeline'),
+  });
 });

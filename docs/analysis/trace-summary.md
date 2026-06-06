@@ -51,8 +51,8 @@ metric_spec {
   query: {
     table: {
       table_name: "memory_rss_and_swap_per_process"
-      module_name: "linux.memory.process"
     }
+    referenced_modules: "linux.memory.process"
     group_by: {
       column_names: "process_name"
       aggregates: {
@@ -89,10 +89,9 @@ with TraceProcessor(trace='my_trace.pftrace') as tp:
 TAB: Command-line shell
 
 ```bash
-trace_processor_shell --summary \
-  --summary-spec spec.textproto \
-  --summary-metrics-v2 memory_per_process \
-  my_trace.pftrace
+trace_processor_shell summarize \
+  --metrics-v2 memory_per_process \
+  my_trace.pftrace spec.textproto
 ```
 
 </tabs?>
@@ -123,8 +122,8 @@ metric_template_spec {
   query: {
     table: {
       table_name: "memory_rss_and_swap_per_process"
-      module_name: "linux.memory.process"
     }
+    referenced_modules: "linux.memory.process"
     group_by: {
       column_names: "process_name"
       aggregates: {
@@ -181,10 +180,9 @@ with TraceProcessor(trace='my_trace.pftrace') as tp:
 TAB: Command-line shell
 
 ```bash
-trace_processor_shell --summary \
-  --summary-spec spec.textproto \
-  --summary-metrics-v2 memory_per_process_min_rss_and_swap,memory_per_process_max_rss_and_swap,memory_per_process_avg_rss_and_swap \
-  my_trace.pftrace
+trace_processor_shell summarize \
+  --metrics-v2 memory_per_process_min_rss_and_swap,memory_per_process_max_rss_and_swap,memory_per_process_avg_rss_and_swap \
+  my_trace.pftrace spec.textproto
 ```
 
 </tabs?>
@@ -227,8 +225,8 @@ metric_template_spec {
   query: {
     table: {
       table_name: "memory_rss_and_swap_per_process"
-      module_name: "linux.memory.process"
     }
+    referenced_modules: "linux.memory.process"
     group_by: {
       column_names: "process_name"
       aggregates: {
@@ -256,7 +254,6 @@ each generated metric, making the output richer and more useful for automated
 tooling.
 
 ## Using Summaries with Custom SQL Modules
-
 
 While the standard library is powerful, you will often need to analyze custom
 events specific to your application. You can achieve this by writing your own
@@ -312,9 +309,9 @@ metric_template_spec {
     table: {
       // The module name is the directory path relative to the package root,
       // with the .sql extension removed.
-      module_name: "my_game.metrics"
       table_name: "game_frame_stats"
     }
+    referenced_modules: "my_game.metrics"
   }
 }
 ```
@@ -358,20 +355,53 @@ with TraceProcessor(trace='my_trace.pftrace', config=config) as tp:
 
 TAB: Command-line shell
 
-Use the `--add-sql-package` flag. You can list the metrics explicitly or use
-the `all` keyword.
+Use the global `--add-sql-package` flag. You can list the metrics explicitly
+or use the `all` keyword.
 
 ```bash
-trace_processor_shell --summary \
+trace_processor_shell summarize \
   --add-sql-package ./my_sql_modules \
-  --summary-spec spec.textproto \
-  --summary-metrics-v2 game_frame_min_duration_ns,game_frame_max_duration_ns,game_frame_avg_duration_ns \
-  my_trace.pftrace
+  --metrics-v2 game_frame_min_duration_ns,game_frame_max_duration_ns,game_frame_avg_duration_ns \
+  my_trace.pftrace spec.textproto
 ```
 
 </tabs?>
 
 ## Common Patterns and Techniques
+
+### Column Transformations
+
+The `select_columns` field provides a powerful way to manipulate the columns of
+your query result. You can rename columns and perform transformations using SQL
+expressions.
+
+Each `SelectColumn` message has two fields:
+
+-   `column_name_or_expression`: The name of a column from the source or a SQL
+    expression.
+-   `alias`: The new name for the column.
+
+#### Example: Renaming and Transforming Columns
+
+This example shows how to select the `ts` and `dur` columns from the `slice`
+table, rename `ts` to `timestamp`, and create a new column `dur_ms` by
+converting `dur` from nanoseconds to milliseconds.
+
+```protobuf
+query: {
+  table: {
+    table_name: "slice"
+  }
+  select_columns: {
+    column_name_or_expression: "ts"
+    alias: "timestamp"
+  }
+  select_columns: {
+    column_name_or_expression: "dur / 1000"
+    alias: "dur_ms"
+  }
+}
+```
 
 ### Analyzing Time Intervals with `interval_intersect`
 
@@ -405,8 +435,8 @@ query: {
        // The base data is CPU time per thread.
        table: {
          table_name: "thread_slice_cpu_time"
-         module_name: "slices.cpu_time"
        }
+       referenced_modules: "slices.cpu_time"
        filters: {
          column_name: "thread_name"
          op: EQUAL
@@ -427,6 +457,50 @@ query: {
       column_name: "cpu_time"
       op: SUM
       result_column_name: "total_cpu_time"
+    }
+  }
+}
+```
+
+### Composing Queries with `dependencies`
+
+The `dependencies` field in the `Sql` source allows you to build complex
+queries by composing them from other structured queries. This is especially
+useful for breaking down a complex analysis into smaller, reusable parts.
+
+Each dependency is given an `alias`, which is a string that can be used in the
+SQL query to refer to the result of the dependency. The SQL query can then
+use this alias as if it were a table.
+
+#### Example: Joining CPU data with CUJ slices
+
+This example shows how to use `dependencies` to join CPU scheduling data
+with CUJ slices. We define two dependencies, one for the CPU data and one for
+the CUJ slices, and then join them in the main SQL query.
+
+```protobuf
+query: {
+  sql: {
+    sql: "SELECT s.id, s.ts, s.dur, t.track_name FROM $slice_table s JOIN $track_table t ON s.track_id = t.id"
+    column_names: "id"
+    column_names: "ts"
+    column_names: "dur"
+    column_names: "track_name"
+    dependencies: {
+      alias: "slice_table"
+      query: {
+        table: {
+          table_name: "slice"
+        }
+      }
+    }
+    dependencies: {
+      alias: "track_table"
+      query: {
+        table: {
+          table_name: "track"
+        }
+      }
     }
   }
 }
@@ -478,14 +552,13 @@ summary = tp.trace_summary(
 
 TAB: Command-line shell
 
-Use both `--summary-metrics-v2` and `--summary-metadata-query`:
+Use both `--metrics-v2` and `--metadata-query`:
 
 ```bash
-trace_processor_shell --summary \\
-  --summary-spec spec.textproto \\
-  --summary-metrics-v2 game_frame_avg_duration_ns \\
-  --summary-metadata-query device_info_query \\
-  my_trace.pftrace
+trace_processor_shell summarize \\
+  --metrics-v2 game_frame_avg_duration_ns \\
+  --metadata-query device_info_query \\
+  my_trace.pftrace spec.textproto
 ```
 
 </tabs?>
@@ -571,6 +644,14 @@ Here are the key differences:
   reliable, long-term tools for analysis, visualization, and regression
   tracking.
 
+## Extending
+
+The message `ValueColumnSpec` permits vendor extensions, such as to support 
+configuring how to aggregate across traces in a dashboard.
+
+We recommend this is only used for levels "above" Perfetto, i.e. not to 
+configure how metrics are produced from a single trace.
+
 ## Reference
 
 ### Running Summaries
@@ -609,27 +690,31 @@ The `trace_summary` method takes the following arguments:
 
 TAB: Command-line shell
 
-The `trace_processor_shell` allows you to compute trace summaries from a trace
-file using dedicated flags.
+The `trace_processor_shell` exposes summaries via the `summarize` subcommand.
+The trace file is the first positional argument; spec files follow as
+additional positionals.
 
 - **Run specific metrics by ID:** Provide a comma-separated list of metric IDs
-  using the `--summary-metrics-v2` flag.
+  using the `--metrics-v2` flag.
   ```bash
-  trace_processor_shell --summary \\
-    --summary-spec YOUR_SPEC_FILE \\
-    --summary-metrics-v2 METRIC_ID_1,METRIC_ID_2 \\
-    TRACE_FILE
+  trace_processor_shell summarize \\
+    --metrics-v2 METRIC_ID_1,METRIC_ID_2 \\
+    TRACE_FILE YOUR_SPEC_FILE
   ```
 - **Run all metrics defined in the spec:** Use the keyword `all`.
   ```bash
-  trace_processor_shell --summary \\
-    --summary-spec YOUR_SPEC_FILE \\
-    --summary-metrics-v2 all \\
-    TRACE_FILE
+  trace_processor_shell summarize \\
+    --metrics-v2 all \\
+    TRACE_FILE YOUR_SPEC_FILE
   ```
-- **Output Format:** Control the output format with `--summary-format`.
+- **Output Format:** Control the output format with `--format`.
   - `text`: Human-readable text protobuf (default).
   - `binary`: Binary protobuf.
+
+NOTE: The classic `--summary --summary-spec FILE --summary-metrics-v2 IDS
+--summary-format FORMAT` invocation is still supported and produces identical
+output. See [Trace Processor → Subcommand interface](trace-processor.md#subcommands)
+for details on the new CLI.
 
 </tabs?>
 
@@ -682,7 +767,9 @@ output.
 - **`value_columns` (repeated string)**: A list of columns from the query. Each
   column will generate a unique metric with the ID `<id_prefix>_<value_column>`.
 - **`value_column_specs` (repeated `ValueColumnSpec`)**: A list of value column
-  specifications, allowing each to have a unique `unit` and `polarity`.
+  specifications, allowing each to have a unique `unit` and `polarity`, as well
+  as any necessary vendor extensions configuring how to manage aggregation
+  across traces.
 - **`query`
   ([`PerfettoSqlStructuredQuery`](/protos/perfetto/perfetto_sql/structured_query.proto))**:
   The shared query that computes the data for all metrics.
@@ -721,3 +808,44 @@ These operations are applied sequentially to the data from the source:
 - **`filters`**: A list of conditions to filter rows.
 - **`group_by`**: Groups rows and applies aggregate functions.
 - **`select_columns`**: Selects and optionally renames columns.
+
+#### Aggregation Operators
+
+The `group_by` operation allows you to use the following aggregate functions:
+
+| Operator                 | Description                                                                                                                                            |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `COUNT`                  | Counts the number of rows in each group. If no `column_name` is specified, this becomes `COUNT(*)` (count all rows). |
+| `SUM`                    | Calculates the sum of a numerical column.                                                                                                              |
+| `MIN`                    | Finds the minimum value of a numerical column.                                                                                                         |
+| `MAX`                    | Finds the maximum value of a numerical column.                                                                                                         |
+| `MEAN`                   | Calculates the average value of a numerical column.                                                                                                    |
+| `MEDIAN`                 | Calculates the 50th percentile of a numerical column.                                                                                                  |
+| `DURATION_WEIGHTED_MEAN` | Calculates the duration-weighted average of a numerical column. This is useful for time-series data where values should be weighted by their duration. |
+| `PERCENTILE`             | Calculates a given percentile of a numerical column. The percentile is specified in the `percentile` field of the `Aggregate` message.                   |
+
+##### Aggregation Field Requirements
+
+- **`COUNT`**: `column_name` is optional. If omitted, it defaults to `COUNT(*)`.
+- **`SUM`, `MIN`, `MAX`, `MEAN`, `MEDIAN`, `DURATION_WEIGHTED_MEAN`**: `column_name` is required.
+- **`PERCENTILE`**: Both `column_name` and `percentile` are required.
+
+##### Example: Calculating the 99th Percentile
+
+This example shows how to calculate the 99th percentile of the `dur` column from the `slice` table.
+
+```protobuf
+query: {
+  table: {
+    table_name: "slice"
+  }
+  group_by: {
+    aggregates: {
+      column_name: "dur"
+      op: PERCENTILE
+      result_column_name: "p99_dur"
+      percentile: 99
+    }
+  }
+}
+```

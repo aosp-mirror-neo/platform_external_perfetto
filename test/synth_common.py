@@ -254,7 +254,7 @@ class Trace(object):
     binder_transaction.debug_id = transaction_id
     binder_transaction.to_proc = reply_pid
     binder_transaction.to_thread = reply_tid
-    binder_transaction.reply = False
+    binder_transaction.reply = 0
 
     # Binder reply start
     ftrace = self.__add_ftrace_event(reply_ts_start, reply_tid)
@@ -267,7 +267,7 @@ class Trace(object):
     reply_binder_transaction.debug_id = reply_id
     reply_binder_transaction.to_proc = pid
     reply_binder_transaction.to_thread = tid
-    reply_binder_transaction.reply = True
+    reply_binder_transaction.reply = 1
 
     # Binder transaction finish
     ftrace = self.__add_ftrace_event(ts_end, tid)
@@ -333,14 +333,17 @@ class Trace(object):
 
   def add_gpu_counter_spec(self,
                            ts,
+                           gpu_id,
                            counter_id,
                            name,
                            description=None,
                            unit_numerators=[],
-                           unit_denominators=[]):
+                           unit_denominators=[],
+                           value_direction=None):
     packet = self.add_packet()
     packet.timestamp = ts
     gpu_counters = packet.gpu_counter_event
+    gpu_counters.gpu_id = gpu_id
     counter_desc = gpu_counters.counter_descriptor
     spec = counter_desc.specs.add()
     spec.counter_id = counter_id
@@ -349,6 +352,8 @@ class Trace(object):
       spec.description = description
     spec.numerator_units.extend(unit_numerators)
     spec.denominator_units.extend(unit_denominators)
+    if value_direction is not None:
+      spec.value_direction = value_direction
 
   def add_gpu_counter(self, ts, counter_id, value, clock_id=None, seq_id=None):
     packet = self.add_packet()
@@ -360,7 +365,10 @@ class Trace(object):
     gpu_counters = self.packet.gpu_counter_event
     gpu_counter = gpu_counters.counters.add()
     gpu_counter.counter_id = counter_id
-    gpu_counter.int_value = value
+    if isinstance(value, float):
+      gpu_counter.double_value = value
+    else:
+      gpu_counter.int_value = value
 
   def add_gpu_render_stages_hw_queue_spec(self, specs=[]):
     packet = self.add_packet()
@@ -392,6 +400,7 @@ class Trace(object):
                             render_subpass_index_mask=None,
                             command_buffer_handle=None,
                             submission_id=None,
+                            render_pass_instance_id=None,
                             extra_data={}):
     packet = self.add_packet()
     packet.timestamp = ts
@@ -412,6 +421,9 @@ class Trace(object):
       render_stage.command_buffer_handle = command_buffer_handle
     if submission_id is not None:
       render_stage.submission_id = submission_id
+    if render_pass_instance_id is not None:
+      render_stage.render_pass_instance_id = render_pass_instance_id
+
     for key, value in extra_data.items():
       data = render_stage.extra_data.add()
       data.name = key
@@ -475,16 +487,18 @@ class Trace(object):
       thread.cpu_freq_indices.append(index)
       thread.cpu_freq_ticks.append(freqs[index])
 
-  def add_gpu_mem_total_ftrace_event(self, ftrace_pid, pid, ts, size):
+  def add_gpu_mem_total_ftrace_event(self, ftrace_pid, pid, ts, size, gpu_id=0):
     ftrace = self.__add_ftrace_event(ts, ftrace_pid)
     gpu_mem_total_ftrace_event = ftrace.gpu_mem_total
+    gpu_mem_total_ftrace_event.gpu_id = gpu_id
     gpu_mem_total_ftrace_event.pid = pid
     gpu_mem_total_ftrace_event.size = size
 
-  def add_gpu_mem_total_event(self, pid, ts, size):
+  def add_gpu_mem_total_event(self, pid, ts, size, gpu_id=0):
     packet = self.add_packet()
     packet.timestamp = ts
     gpu_mem_total_event = packet.gpu_mem_total_event
+    gpu_mem_total_event.gpu_id = gpu_id
     gpu_mem_total_event.pid = pid
     gpu_mem_total_event.size = size
 
@@ -530,23 +544,6 @@ class Trace(object):
       packet.track_descriptor.process.process_name = process_name
     return packet
 
-  def add_chrome_process_track_descriptor(
-      self,
-      process_track,
-      pid=None,
-      process_type=None,
-      host_app_package_name="org.chromium.chrome"):
-    if process_type is None:
-      process_type = self.prototypes.ChromeProcessDescriptor \
-        .ProcessType \
-        .PROCESS_RENDERER
-
-    packet = self.add_process_track_descriptor(process_track, pid=pid)
-    chrome_process = packet.track_descriptor.chrome_process
-    chrome_process.process_type = process_type
-    chrome_process.host_app_package_name = host_app_package_name
-    return packet
-
   def add_thread_track_descriptor(self,
                                   process_track,
                                   thread_track,
@@ -563,27 +560,6 @@ class Trace(object):
       packet.track_descriptor.thread.tid = tid
     if thread_name is not None:
       packet.track_descriptor.thread.thread_name = thread_name
-    return packet
-
-  def add_chrome_thread_track_descriptor(self,
-                                         process_track,
-                                         thread_track,
-                                         trusted_packet_sequence_id=None,
-                                         pid=None,
-                                         tid=None,
-                                         thread_type=None):
-    if thread_type is None:
-      thread_type = self.prototypes.ThreadDescriptor \
-        .ChromeThreadType \
-        .CHROME_THREAD_TYPE_UNSPECIFIED
-
-    packet = self.add_thread_track_descriptor(
-        process_track,
-        thread_track,
-        trusted_packet_sequence_id=trusted_packet_sequence_id,
-        pid=pid,
-        tid=tid)
-    packet.track_descriptor.thread.chrome_thread_type = thread_type
     return packet
 
   def add_trace_packet_defaults(self,
@@ -607,31 +583,6 @@ class Trace(object):
       .BuiltinCounterType \
       .COUNTER_THREAD_TIME_NS
     return packet
-
-  def add_chrome_thread_with_cpu_counter(self,
-                                         process_track,
-                                         thread_track,
-                                         trusted_packet_sequence_id=None,
-                                         counter_track=None,
-                                         pid=None,
-                                         tid=None,
-                                         thread_type=None):
-    self.add_chrome_thread_track_descriptor(
-        process_track,
-        thread_track,
-        trusted_packet_sequence_id=trusted_packet_sequence_id,
-        pid=pid,
-        tid=tid,
-        thread_type=thread_type)
-    self.add_trace_packet_defaults(
-        trusted_packet_sequence_id=trusted_packet_sequence_id,
-        counter_track=counter_track,
-        thread_track=thread_track)
-
-    self.add_counter_track_descriptor(
-        trusted_packet_sequence_id=trusted_packet_sequence_id,
-        counter_track=counter_track,
-        thread_track=thread_track)
 
   def add_track_event_slice_begin(self,
                                   name,
@@ -804,7 +755,8 @@ class Trace(object):
                                            gpu_composition,
                                            jank_type,
                                            prediction_type,
-                                           jank_severity_type=None):
+                                           jank_severity_type=None,
+                                           jank_score=0):
     packet = self.add_packet()
     packet.timestamp = ts
     event = packet.frame_timeline_event.actual_surface_frame_start
@@ -825,6 +777,7 @@ class Trace(object):
       else:
         event.jank_severity_type = jank_severity_type
       event.prediction_type = prediction_type
+      event.jank_severity_score = jank_score
 
   def add_frame_end_event(self, ts, cookie):
     packet = self.add_packet()
@@ -873,6 +826,11 @@ def create_trace():
         setattr(res, desc.name, desc.number)
       return res
 
+  ChromeEnums = namedtuple('ChromeEnums', [
+      'ProcessType',
+      'ThreadType',
+  ])
+
   ChromeLatencyInfo = namedtuple('ChromeLatencyInfo', [
       'ComponentType',
       'Step',
@@ -880,6 +838,7 @@ def create_trace():
 
   Prototypes = namedtuple('Prototypes', [
       'TrackEvent',
+      'ChromeEnums',
       'ChromeRAILMode',
       'ChromeLatencyInfo',
       'ChromeProcessDescriptor',
@@ -899,6 +858,14 @@ def create_trace():
   prototypes = Prototypes(
       TrackEvent=get_message_class(
           pool, pool.FindMessageTypeByName('perfetto.protos.TrackEvent')),
+      ChromeEnums=ChromeEnums(
+          ProcessType=EnumPrototype.from_descriptor(
+              pool.FindEnumTypeByName(
+                  'perfetto.protos.chrome_enums.ProcessType')),
+          ThreadType=EnumPrototype.from_descriptor(
+              pool.FindEnumTypeByName(
+                  'perfetto.protos.chrome_enums.ThreadType')),
+      ),
       ChromeRAILMode=EnumPrototype.from_descriptor(
           pool.FindEnumTypeByName('perfetto.protos.ChromeRAILMode')),
       ChromeLatencyInfo=chrome_latency_info_prototypes,

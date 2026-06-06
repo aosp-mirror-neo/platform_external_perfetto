@@ -183,11 +183,20 @@ BUILD_DEPS_HOST = [
         'https://android.googlesource.com/platform/external/googletest.git',
         '609281088cfefc76f9d0ce82e1ff6c30cc3591e5', 'all', 'all'),
 
-    # Keep in sync with Chromium's //third_party/protobuf.
+    # Keep in sync with gRPC's third_party/protobuf.
     Dependency(
         'buildtools/protobuf',
         'https://chromium.googlesource.com/external/github.com/protocolbuffers/protobuf.git',
-        'f0dc78d7e6e331b8c6bb2d5283e06aa26883ca7c',  # refs/tags/v21.12
+        '74211c0dfc2777318ab53c2cd2c317a2ef9012de',  # refs/tags/v31.1
+        'all',
+        'all'),
+
+    # Required by protobuf v22+ and gRPC. It's not allowed in our repo beyond
+    # the usage by those deps.
+    Dependency(
+        'buildtools/abseil-cpp',
+        'https://chromium.googlesource.com/external/github.com/abseil/abseil-cpp.git',
+        '76bb24329e8bf5f39704eb10d21b9a80befa7c81',  # 20250512.1
         'all',
         'all'),
 
@@ -243,16 +252,6 @@ BUILD_DEPS_HOST = [
         'all',
         'all'),
 
-    # JsonCpp for legacy json import. Used only by the trace processor in
-    # standalone builds.
-    # If updating the version, also update bazel/deps.bzl.
-    Dependency(
-        'buildtools/jsoncpp',
-        'https://chromium.googlesource.com/external/github.com/open-source-parsers/jsoncpp.git',
-        '6aba23f4a8628d599a9ef7fa4811c4ff6e4070e2',  # refs/tags/1.9.3.
-        'all',
-        'all'),
-
     # Libexpat for Instruments XML import.
     # If updating the version, also update bazel/deps.bzl.
     Dependency(
@@ -283,10 +282,10 @@ BUILD_DEPS_HOST = [
         '4b59ea8471e89d01300481a92de3230b79b6d7c7', 'all', 'all'),
     Dependency('buildtools/android-logging',
                'https://android.googlesource.com/platform/system/logging.git',
-               '7b36b566c9113fc703d68f76e8f40c0c2432481c', 'all', 'all'),
+               'da4d6df49d1d6c971be508dcde18e8b00bb74581', 'all', 'all'),
     Dependency('buildtools/android-libbase',
                'https://android.googlesource.com/platform/system/libbase.git',
-               '78f1c2f83e625bdf66d55b48bdb3a301c20d2fb3', 'all', 'all'),
+               '18c2bd4f3607cb300bb96e543df91dfdda6a9655', 'all', 'all'),
     Dependency(
         'buildtools/android-libprocinfo',
         'https://android.googlesource.com/platform/system/libprocinfo.git',
@@ -321,6 +320,18 @@ BUILD_DEPS_HOST = [
         'https://storage.googleapis.com/perfetto/bloaty-1.1-b3b829de35babc2fe831b9488ad2e50bca939412-mac.zip',
         '2d301bd72a20e3f42888c9274ceb4dca76c103608053572322412c2c65ab8cb8',
         'darwin', 'all'),
+    # RE2 and PCRE2 for trace processor regex support.
+    # If updating the RE2 version, also update bazel/deps.bzl.
+    Dependency(
+        'buildtools/re2',
+        'https://chromium.googlesource.com/external/github.com/google/re2.git',
+        '927f5d53caf8111721e734cf24724686bb745f55', 'all', 'all'),
+    Dependency(
+        'buildtools/pcre2',
+        'https://github.com/PCRE2Project/pcre2.git',
+        '6ae58beca071f13ccfed31d03b3f479ab520639b',  # refs/tags/pcre2-10.44
+        'all',
+        'all'),
     Dependency(
         'buildtools/open_csd',
         'https://android.googlesource.com/platform/external/OpenCSD.git',
@@ -332,23 +343,23 @@ BUILD_DEPS_HOST = [
 BUILD_DEPS_BAZEL = [
     Dependency(
         'buildtools/mac/bazel',
-        'https://github.com/bazelbuild/bazel/releases/download/7.4.1/bazel-7.4.1-darwin-x86_64',
-        '52dd34c17cc97b3aa5bdfe3d45c4e3938226f23dd0bfb47beedd625a953f1f05',
+        'https://github.com/bazelbuild/bazel/releases/download/8.5.0/bazel-8.5.0-darwin-x86_64',
+        '84e1b822b6d076151a9a5b7a962e8230f565a17207196056bfe35303077b8147',
         'darwin', 'x64'),
     Dependency(
         'buildtools/mac/bazel',
-        'https://github.com/bazelbuild/bazel/releases/download/7.4.1/bazel-7.4.1-darwin-arm64',
-        '02b117b97d0921ae4d4f4e11d27e2c0930381df416e373435d5d0419c6a26f24',
+        'https://github.com/bazelbuild/bazel/releases/download/8.5.0/bazel-8.5.0-darwin-arm64',
+        'a89f446641ab1cce603691cb7030865d1fb014e260ee5710615516e3cacd2414',
         'darwin', 'arm64'),
     Dependency(
         'buildtools/linux64/bazel',
-        'https://github.com/bazelbuild/bazel/releases/download/7.4.1/bazel-7.4.1-linux-x86_64',
-        'c97f02133adce63f0c28678ac1f21d65fa8255c80429b588aeeba8a1fac6202b',
+        'https://github.com/bazelbuild/bazel/releases/download/8.5.0/bazel-8.5.0-linux-x86_64',
+        '18255229d933b8da10151bdef223a302744296b09af8af1988c93faa1ea3c71f',
         'linux', 'x64'),
     Dependency(
         'buildtools/linux64/bazel',
-        'https://github.com/bazelbuild/bazel/releases/download/7.4.1/bazel-7.4.1-linux-arm64',
-        'd7aedc8565ed47b6231badb80b09f034e389c5f2b1c2ac2c55406f7c661d8b88',
+        'https://github.com/bazelbuild/bazel/releases/download/8.5.0/bazel-8.5.0-linux-arm64',
+        '0c455abf42814ac53539ddd8147249a11b9e05c7dc83dbd6c8dfac1aec243d85',
         'linux', 'arm64'),
 ]
 
@@ -421,7 +432,7 @@ EMULATOR_DEPS_ANDROID = [
 # This variable is updated by tools/roll-catapult-trace-viewer.
 CATAPULT_SHA256 = 'b30108e05268ce6c65bb4126b65f6bfac165d17f5c1fd285046e7e6fd76c209f'
 
-TYPEFACES_SHA256 = '1065172aaf0e9c22bc4f206ed9fdf5f1b4355d233fb21f9f26a89cd66c941940'
+TYPEFACES_SHA256 = '2325f6ee28898f3c04b76ea6e27e5e0109eec20c7338d58808cba84212ed075c'
 
 UI_DEPS = [
     Dependency(
@@ -443,7 +454,12 @@ UI_DEPS = [
         'buildtools/mac/emsdk.tgz',
         'https://storage.googleapis.com/perfetto/emscripten-4.0.8-mac.tgz',
         '2682c43580ae2265b4c7f3c7963629f7f501eb24a8ffa01be0059f9f5b3b8cd0',
-        'darwin', 'all'),
+        'darwin', 'arm64'),
+    Dependency(
+        'buildtools/mac/emsdk.tgz',
+        'https://storage.googleapis.com/perfetto/emscripten-4.0.8-mac-x64.tgz',
+        'e1b2e6d4797338ed884f9d8a8419f93fc42cfcdea5e8a8b29fe13c6fd3fe7f7a',
+        'darwin', 'x64'),
     Dependency(
         'buildtools/linux64/emsdk.tgz',
         'https://storage.googleapis.com/perfetto/emscripten-4.0.8-linux.tgz',
@@ -484,10 +500,92 @@ BIGTRACE_DEPS = [
     Dependency(
         'buildtools/grpc/src',
         'https://chromium.googlesource.com/external/github.com/grpc/grpc.git',
-        '4795c5e69b25e8c767b498bea784da0ef8c96fd5', 'all', 'all', True),
+        'f5ffb68d8a2fd603dff16287e90a4ac571e1fec6', 'all', 'all',
+        True),  # v1.76.0
     Dependency('buildtools/cpp-httplib',
                'https://github.com/yhirose/cpp-httplib.git',
                '6c3e8482f7b4e3b307bb42afbb85fd8771da86b8', 'all', 'all', True)
+]
+
+# Syntaqlite CLI prebuilt binaries. Used by tools/format-sql-sources to format
+# `.sql` files (via `syntaqlite fmt`) and by tools/gen_syntaqlite_parser to
+# regenerate src/trace_processor/perfetto_sql/syntaqlite/syntaqlite_perfetto.{c,h}
+# from the canonical perfetto.y + perfetto.synq grammar files.
+SYNTAQLITE_DEPS = [
+    Dependency(
+        'buildtools/syntaqlite.tgz',
+        'https://github.com/LalitMaganti/syntaqlite/releases/download/v0.5.9/syntaqlite-linux-x64.tar.gz',
+        '7f4f290ee3c7d167118eb81a0da85fcddc0bd45c0de502f401e15d67f95c5da0',
+        'linux', 'x64'),
+    Dependency(
+        'buildtools/syntaqlite.tgz',
+        'https://github.com/LalitMaganti/syntaqlite/releases/download/v0.5.9/syntaqlite-linux-arm64.tar.gz',
+        'c43b8d813f23b752ed87f95de6afaa3ca7d3113c418e7f96099c08ec439a1e24',
+        'linux', 'arm64'),
+    Dependency(
+        'buildtools/syntaqlite.tgz',
+        'https://github.com/LalitMaganti/syntaqlite/releases/download/v0.5.9/syntaqlite-macos-x64.tar.gz',
+        'efa2ebffc333584067865f5c7efb86053d0ad47494dc4b6ef21c65f802d17b94',
+        'darwin', 'x64'),
+    Dependency(
+        'buildtools/syntaqlite.tgz',
+        'https://github.com/LalitMaganti/syntaqlite/releases/download/v0.5.9/syntaqlite-macos-arm64.tar.gz',
+        '760416147c489b2b9a04a1ad98e4e94b429d6682f4c45a48611d9571039e1718',
+        'darwin', 'arm64'),
+    Dependency(
+        'buildtools/syntaqlite.zip',
+        'https://github.com/LalitMaganti/syntaqlite/releases/download/v0.5.9/syntaqlite-windows-x64.zip',
+        'fc94cfca32e4b4dac23c85e3b2b8450e9001fae8ea22c0fb31f515adbfa35342',
+        'windows', 'x64'),
+    Dependency(
+        'buildtools/syntaqlite.zip',
+        'https://github.com/LalitMaganti/syntaqlite/releases/download/v0.5.9/syntaqlite-windows-arm64.zip',
+        '544843cb3ae2aee157fca4600a871f75b56c245586609ec47f9901565657d1fe',
+        'windows', 'arm64'),
+]
+
+# Dependencies to build Rust SDK.
+BUILD_DEPS_RUST = [
+    Dependency(
+        'buildtools/rustup/rustup-init.sh', 'https://sh.rustup.rs',
+        '6c30b75a75b28a96fd913a037c8581b580080b6ee9b8169a3c0feb1af7fe8caf',
+        'all', 'all'),
+]
+
+# Maven jars used when building / testing the perfetto Java SDK on host.
+# Opt-in via --java-sdk; the standard build does not download or link
+# against any of these.
+JAVA_SDK_DEPS = [
+    Dependency(
+        'buildtools/java_sdk/junit-4.13.2.jar',
+        'https://repo1.maven.org/maven2/junit/junit/4.13.2/junit-4.13.2.jar',
+        '8e495b634469d64fb8acfa3495a065cbacc8a0fff55ce1e31007be4c16dc57d3',
+        'all', 'all'),
+    Dependency(
+        'buildtools/java_sdk/hamcrest-2.2.jar',
+        'https://repo1.maven.org/maven2/org/hamcrest/hamcrest/2.2/hamcrest-2.2.jar',
+        '5e62846a89f05cd78cd9c1a553f340d002458380c320455dd1f8fc5497a8a1c1',
+        'all', 'all'),
+    Dependency(
+        'buildtools/java_sdk/truth-1.4.4.jar',
+        'https://repo1.maven.org/maven2/com/google/truth/truth/1.4.4/truth-1.4.4.jar',
+        '52c86cddadc31bc8457c1e15689fc6b75e2e97ce2a83d8b54b795d556d489f8c',
+        'all', 'all'),
+    Dependency(
+        'buildtools/java_sdk/guava-33.4.0-jre.jar',
+        'https://repo1.maven.org/maven2/com/google/guava/guava/33.4.0-jre/guava-33.4.0-jre.jar',
+        'b918c98a7e44dbe94ebd9fe3e40cddaadb5a93e6a78eb6008b42df237241e538',
+        'all', 'all'),
+    Dependency(
+        'buildtools/java_sdk/protobuf-java-4.31.1.jar',
+        'https://repo1.maven.org/maven2/com/google/protobuf/protobuf-java/4.31.1/protobuf-java-4.31.1.jar',
+        'd60dfe7c68a0d38a248cca96924f289dc7e1966a887ee7cae397701af08575ae',
+        'all', 'all'),
+    Dependency(
+        'buildtools/java_sdk/error_prone_annotations-2.36.0.jar',
+        'https://repo1.maven.org/maven2/com/google/errorprone/error_prone_annotations/2.36.0/error_prone_annotations-2.36.0.jar',
+        '77440e270b0bc9a249903c5a076c36a722c4886ca4f42675f2903a1c53ed61a5',
+        'all', 'all'),
 ]
 
 # Sysroots required to cross-compile Linux targets (linux-arm{,64}).
@@ -508,7 +606,7 @@ BUILD_DEPS_LINUX_CROSS_SYSROOTS = [
 ALL_DEPS = (
     BUILD_DEPS_HOST + BUILD_DEPS_BAZEL + BUILD_DEPS_ANDROID +
     BUILD_DEPS_LINUX_CROSS_SYSROOTS + TEST_DEPS_ANDROID +
-    EMULATOR_DEPS_ANDROID + UI_DEPS)
+    EMULATOR_DEPS_ANDROID + UI_DEPS + BUILD_DEPS_RUST + SYNTAQLITE_DEPS)
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 UI_DIR = os.path.join(ROOT_DIR, 'ui')
@@ -521,6 +619,11 @@ PYTHON_VENV_BIN_DIR = os.path.join(
 PYTHON_STATUS_FILE = os.path.join(PYTHON_VENV_DIR, '.last_install')
 PYTHON_REQUIREMENTS = os.path.join(ROOT_DIR, 'python', 'requirements.txt')
 TEST_DATA_SCRIPT = os.path.join(TOOLS_DIR, 'test_data')
+RUST_TOOLCHAIN = os.environ.get("RUST_TOOLCHAIN", "nightly-2025-01-03")
+RUSTUP_HOME = os.path.join(ROOT_DIR, 'buildtools/rustup')
+RUSTUP_INIT_FILE = os.path.join(RUSTUP_HOME, 'rustup-init.sh')
+CARGO_HOME = os.path.join(ROOT_DIR, '.cargo')
+RUSTUP_FILE = os.path.join(CARGO_HOME, 'bin/rustup')
 
 
 def CheckCallRetry(*args, **kwargs):
@@ -591,7 +694,18 @@ def ExtractZipfilePreservePermissions(zf, info, path):
 
 
 def IsGitRepoCheckoutOutAtRevision(path, revision):
-  return ReadFile(os.path.join(path, '.git', 'HEAD')) == revision
+  # Use git rev-parse instead of reading .git/HEAD directly.
+  # Newer git versions (2.45+) use the reftable backend where HEAD doesn't
+  # contain the raw SHA in detached HEAD state.
+  if not os.path.isdir(os.path.join(path, '.git')):
+    return False
+  try:
+    actual = subprocess.check_output(
+        ['git', 'rev-parse', 'HEAD'], cwd=path,
+        stderr=subprocess.DEVNULL).decode().strip()
+    return actual == revision
+  except subprocess.CalledProcessError:
+    return False
 
 
 def RmtreeIfExists(path):
@@ -688,6 +802,55 @@ def CheckNodeModules():
   return expected == actual
 
 
+def InstallRustToolchain(force_clean=False):
+  if force_clean:
+    logging.info('Clearing %s', RUSTUP_HOME)
+    subprocess.check_call(
+        ['git', 'clean', '-qxffd', RUSTUP_HOME, '--exclude=rustup-init.sh'],
+        cwd=ROOT_DIR)
+    logging.info('Clearing %s', CARGO_HOME)
+    subprocess.check_call(['git', 'clean', '-qxffd', CARGO_HOME], cwd=ROOT_DIR)
+
+  cmd = [
+      'sh', RUSTUP_INIT_FILE, '-y', f'--default-toolchain={RUST_TOOLCHAIN}',
+      '--no-modify-path', '--profile=minimal', '--component=rustfmt,clippy'
+  ]
+  env = os.environ.copy()
+  env['RUSTUP_HOME'] = RUSTUP_HOME
+  env['CARGO_HOME'] = CARGO_HOME
+  logging.info(f'Installing rust toolchain using `{" ".join(cmd)}`')
+  subprocess.check_call(cmd, cwd=ROOT_DIR, env=env)
+
+
+def CheckRustToolchain():
+  """Returns True if the toolchain is up-to-date.
+
+  Checks if Rust toolchains are up to date using `rustup check`
+  and returns True if up to date, False otherwise.
+  """
+  if not os.path.exists(RUSTUP_FILE):
+    return False
+
+  # Run rustup check and capture its output and exit code.
+  env = os.environ.copy()
+  env['RUSTUP_HOME'] = RUSTUP_HOME
+  env['CARGO_HOME'] = CARGO_HOME
+  result = subprocess.run([RUSTUP_FILE, "check"],
+                          capture_output=True,
+                          text=True,
+                          check=False)
+  if result.returncode == 0:
+    if "update available" not in result.stdout.lower(
+    ) and "update available" not in result.stderr.lower():
+      return True
+  logging.info("rustup check stdout:")
+  logging.info(result.stdout)
+  logging.info("rustup check stderr:")
+  logging.info(result.stderr)
+  logging.info(f"rustup check exit code: {result.returncode}")
+  return False
+
+
 def CheckPythonVenv():
   """Returns True if the python venv is up-to-date."""
   if not os.path.exists(PYTHON_STATUS_FILE):
@@ -695,20 +858,48 @@ def CheckPythonVenv():
   with open(PYTHON_STATUS_FILE, 'r') as f:
     actual = f.read()
   expected = HashLocalFile(PYTHON_REQUIREMENTS)
-  return expected == actual
+  if expected != actual:
+    return False
+  # The venv can be invalidated if the version of python in the system is
+  # upgraded. Detect that by trying to find its own pip.
+  venv_python_exe = 'python3' if sys.platform != 'win32' else 'python'
+  venv_python = os.path.join(PYTHON_VENV_BIN_DIR, venv_python_exe)
+  cmd = [venv_python, '-c', 'import pip']
+  if subprocess.call(cmd, stderr=subprocess.DEVNULL) != 0:
+    logging.warning('The python venv is stale due an upgrade of the system ' +
+                    'python package and needs regeneration')
+    return False
+  return True
 
 
-def InstallPythonVenv():
+def InstallPythonVenv(public_pypi=False):
   venv_pip = os.path.join(PYTHON_VENV_BIN_DIR, 'pip3')
-  cur_python_interpreter = sys.executable
-  if not os.path.exists(venv_pip):
-    cmd = [cur_python_interpreter, '-m', 'venv', PYTHON_VENV_DIR]
-    logging.info(f'Installing python venv {" ".join(cmd)}')
-    subprocess.check_call(cmd)
+  # Do not use sys.executable since that binary might live in the venv dir
+  # we're about to remove right below.
+  python_interpreter = 'python3' if sys.platform != 'win32' else 'python3.exe'
 
-  cmd = [venv_pip, 'install', '-r', PYTHON_REQUIREMENTS]
-  logging.info(f'Updating pythong packages {" ".join(cmd)}')
+  shutil.rmtree(PYTHON_VENV_DIR, ignore_errors=True)
+  cmd = [python_interpreter, '-m', 'venv', PYTHON_VENV_DIR]
+  logging.info(f'Installing python venv {" ".join(cmd)}')
   subprocess.check_call(cmd)
+  cmd = [venv_pip, 'install', '--only-binary=:all:']
+  if public_pypi:
+    cmd += ['--index-url', 'https://pypi.org/simple/']
+  cmd += ['-r', PYTHON_REQUIREMENTS]
+  logging.info(f'Updating python packages {" ".join(cmd)}')
+  if subprocess.call(cmd) != 0:
+    if shutil.which("gpkg"):
+      # Give actionable instructions to Googlers on how to go/corp-airlock.
+      print(
+          '''\033[33m
++---------------------------------------------------------+
+| venv installation failed, likely due to go/corp-airlock |
+| Run `gcert && gpkg setup` and try again                 |
++---------------------------------------------------------+
+\033[0m''',
+          file=sys.stderr)
+    sys.exit(1)
+
   with open(PYTHON_STATUS_FILE, 'w') as f:
     f.write(HashLocalFile(PYTHON_REQUIREMENTS))
 
@@ -764,6 +955,10 @@ def Main():
       help='Node and NPM packages to Build the Web-based UI via ./ui/build')
   parser.add_argument(
       '--grpc', action='store_true', help='Packages to build gRPC')
+  parser.add_argument(
+      '--public-pypi',
+      action='store_true',
+      help='Force pip to use the public PyPI index (https://pypi.org/simple/)')
   parser.add_argument('--check-only')
   parser.add_argument('--filter', action='append')
   parser.add_argument('--verify', help='Check all URLs', action='store_true')
@@ -783,6 +978,12 @@ def Main():
       default=GetArch(),
       choices=['arm64', 'x64'],
       help='Override the autodetected build CPU architecture')
+  parser.add_argument(
+      '--rust', action='store_true', help='Rust toolchain to build Rust SDK')
+  parser.add_argument(
+      '--java-sdk',
+      action='store_true',
+      help='Maven jars used to build/test the perfetto Java SDK on host')
   args = parser.parse_args()
   if args.verify:
     CheckHashes()
@@ -814,8 +1015,14 @@ def Main():
   # TODO(b/360084012) Change the arg name to bigtrace
   if args.grpc:
     deps += BIGTRACE_DEPS
+  if args.rust:
+    deps += BUILD_DEPS_RUST
+  if args.java_sdk:
+    deps += JAVA_SDK_DEPS
+  deps += SYNTAQLITE_DEPS
   deps_updated = False
   nodejs_updated = False
+  rustup_updated = False
 
   for old_dir in CLEANUP_OLD_DIRS:
     RmtreeIfExists(os.path.join(ROOT_DIR, old_dir))
@@ -861,6 +1068,8 @@ def Main():
       shutil.move(download_path, local_path)
       if 'nodejs' in dep.target_folder:
         nodejs_updated = True
+      if 'rustup' in dep.target_folder:
+        rustup_updated = True
 
     assert (HashLocalFile(local_path) == dep.checksum)
 
@@ -917,7 +1126,13 @@ def Main():
     if args.check_only:
       deps_updated |= venv_needs_update
     elif venv_needs_update:
-      InstallPythonVenv()
+      InstallPythonVenv(public_pypi=args.public_pypi)
+
+  if args.rust:
+    if args.check_only:
+      deps_updated |= not CheckRustToolchain()
+    else:
+      InstallRustToolchain(force_clean=rustup_updated)
 
   # Install the pre-push hook if the .git/hooks directory exists and it's a
   # non check-only invocation. Not on windows (symlinks are not supported

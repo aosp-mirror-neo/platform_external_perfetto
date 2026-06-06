@@ -12,14 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import {Engine} from '../../trace_processor/engine';
-import {QueryResult, SqlValue} from 'src/trace_processor/query_result';
+import type {Engine} from '../../trace_processor/engine';
+import type {QueryResult, SqlValue} from 'src/trace_processor/query_result';
 
 export async function runQueryForMcp(
   engine: Engine,
   query: string,
 ): Promise<string> {
-  const result = await engine.query(query, 'PerfettoMcp');
+  const result = await engine.query(query);
   return resultToJson(result);
 }
 
@@ -27,6 +27,12 @@ export async function resultToJson(result: QueryResult): Promise<string> {
   const columns = result.columns();
   const rows: unknown[] = [];
   for (const it = result.iter({}); it.valid(); it.next()) {
+    if (rows.length > 5000) {
+      throw new Error(
+        'Query returned too many results, max 5000 rows. Results should be aggregates rather than raw data.',
+      );
+    }
+
     const row: {[key: string]: SqlValue} = {};
     for (const name of columns) {
       let value = it.get(name);

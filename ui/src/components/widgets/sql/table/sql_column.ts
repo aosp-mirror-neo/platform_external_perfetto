@@ -13,7 +13,7 @@
 // limitations under the License.
 
 import {arrayEquals} from '../../../../base/array_utils';
-import {SortDirection} from '../../../../base/comparison_utils';
+import type {SortDirection} from '../../../../base/comparison_utils';
 
 // A column in the SQL query. It can be either be:
 // - A column in the table (represented by a string).
@@ -64,6 +64,9 @@ export function sqlColumnId(column: SqlColumn): string {
   if (column instanceof SqlExpression) {
     if (column.id !== undefined) return column.id;
     return `${column.op(column.columns.map(sqlColumnId))}`;
+  }
+  if (column.id !== undefined) {
+    return column.id;
   }
   // Special case: If the join is performed on a single column `id`, we can use a simpler representation (i.e. `table[id].column`).
   if (arrayEquals(Object.keys(column.source.joinOn), ['id'])) {

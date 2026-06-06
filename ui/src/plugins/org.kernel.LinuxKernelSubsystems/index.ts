@@ -13,8 +13,8 @@
 // limitations under the License.
 
 import {NUM, STR_NULL} from '../../trace_processor/query_result';
-import {Trace} from '../../public/trace';
-import {PerfettoPlugin} from '../../public/plugin';
+import type {Trace} from '../../public/trace';
+import type {PerfettoPlugin} from '../../public/plugin';
 import {createTraceProcessorSliceTrack} from '../dev.perfetto.TraceProcessorTrack/trace_processor_slice_track';
 import {SLICE_TRACK_KIND} from '../../public/track_kinds';
 import {TrackNode} from '../../public/workspace';
@@ -32,7 +32,7 @@ export default class implements PerfettoPlugin {
     });
     const rpm = await this.addRpmTracks(ctx);
     if (rpm.hasChildren) {
-      ctx.workspace.addChildInOrder(kernel);
+      ctx.defaultWorkspace.addChildInOrder(kernel);
       kernel.addChildInOrder(rpm);
     }
   }
@@ -70,9 +70,8 @@ export default class implements PerfettoPlugin {
           trackIds: [trackId],
         }),
         tags: {
-          kind: SLICE_TRACK_KIND,
+          kinds: [SLICE_TRACK_KIND],
           trackIds: [trackId],
-          groupName: `Linux Kernel Devices`,
         },
       });
       const track = new TrackNode({uri, name: name});

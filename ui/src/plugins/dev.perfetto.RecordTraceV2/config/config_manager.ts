@@ -12,12 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import protos from '../../../protos';
-import {assertExists, assertFalse, assertTrue} from '../../../base/logging';
+import type protos from '../../../protos';
+import {assertExists, assertFalse, assertTrue} from '../../../base/assert';
 import {getOrCreate} from '../../../base/utils';
-import {ProbesSchema} from '../serialization_schema';
-import {TargetPlatformId} from '../interfaces/target_platform';
-import {RecordProbe, supportsPlatform} from './config_interfaces';
+import type {ProbesSchema} from '../serialization_schema';
+import type {TargetPlatformId} from '../interfaces/target_platform';
+import {type RecordProbe, supportsPlatform} from './config_interfaces';
 import {DEFAULT_BUFFER_ID, TraceConfigBuilder} from './trace_config_builder';
 
 /**
@@ -39,6 +39,13 @@ export class ConfigManager {
   private _traceConfig = new TraceConfigBuilder();
   private enabledProbes = new Map<string, boolean>();
   private indirectlyEnabledProbes = new Map<string, Set<string>>();
+  private _generation = 0;
+
+  constructor() {}
+
+  get generation() {
+    return this._generation;
+  }
 
   get traceConfig() {
     return this._traceConfig;
@@ -67,6 +74,8 @@ export class ConfigManager {
         depSet.delete(probeId);
       }
     }
+    // Notify that probe settings changed
+    this._generation++;
   }
 
   isProbeEnabled(probeId: string): boolean {
@@ -75,6 +84,15 @@ export class ConfigManager {
       this.indirectlyEnabledProbes.get(probeId)?.size,
     );
     return directlyEnabled || enabledDueToDeps;
+  }
+
+  hasActiveProbes(): boolean {
+    for (const probeId of this.probesById.keys()) {
+      if (this.isProbeEnabled(probeId)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**

@@ -17,7 +17,6 @@
 #include "src/traced/probes/ftrace/predefined_tracepoints.h"
 
 #include <map>
-#include <set>
 
 #include "src/traced/probes/ftrace/proto_translation_table.h"
 #include "src/traced/probes/ftrace/tracefs.h"
@@ -84,13 +83,23 @@ base::FlatSet<GroupAndName> GenerateGfxTracePoints(
   AddEventGroup(table, "dpu", &events);
   InsertEvent("dpu", "tracing_mark_write", &events);
   InsertEvent("dpu", "disp_dpu_underrun", &events);
+  InsertEvent("dpu", "disp_dpu_line_underrun", &events);
+  InsertEvent("dpu", "disp_frame_start_timeout", &events);
+  InsertEvent("dpu", "disp_frame_done_timeout", &events);
+  InsertEvent("dpu", "disp_frame_start_missing", &events);
+  InsertEvent("dpu", "disp_frame_done_missing", &events);
 
   AddEventGroup(table, "g2d", &events);
   InsertEvent("g2d", "tracing_mark_write", &events);
   InsertEvent("g2d", "g2d_perf_update_qos", &events);
+  InsertEvent("g2d", "g2d_slice_instant", &events);
+  InsertEvent("g2d", "g2d_counter", &events);
 
   AddEventGroup(table, "panel", &events);
   InsertEvent("panel", "panel_write_generic", &events);
+  InsertEvent("panel", "gram_collision", &events);
+  InsertEvent("panel", "panel_settings_full", &events);
+  InsertEvent("panel", "panel_settings_lite", &events);
   return events;
 }
 
@@ -297,6 +306,8 @@ base::FlatSet<GroupAndName> GenerateMemreclaimTracePoints(
   base::FlatSet<GroupAndName> events;
   InsertEvent("vmscan", "mm_vmscan_direct_reclaim_begin", &events);
   InsertEvent("vmscan", "mm_vmscan_direct_reclaim_end", &events);
+  InsertEvent("vmscan", "mm_vmscan_memcg_reclaim_begin", &events);
+  InsertEvent("vmscan", "mm_vmscan_memcg_reclaim_end", &events);
   InsertEvent("vmscan", "mm_vmscan_kswapd_wake", &events);
   InsertEvent("vmscan", "mm_vmscan_kswapd_sleep", &events);
   AddEventGroup(table, "lowmemorykiller", &events);
@@ -418,24 +429,24 @@ GeneratePredefinedTracePoints(const ProtoTranslationTable* table,
 
 std::map<std::string, base::FlatSet<GroupAndName>> GetPredefinedTracePoints(
     const ProtoTranslationTable* table,
-    Tracefs* ftrace) {
-  return GeneratePredefinedTracePoints(table, ftrace);
+    Tracefs* tracefs) {
+  return GeneratePredefinedTracePoints(table, tracefs);
 }
 
 std::map<std::string, base::FlatSet<GroupAndName>>
 GetAccessiblePredefinedTracePoints(const ProtoTranslationTable* table,
-                                   Tracefs* ftrace) {
-  auto tracepoints = GetPredefinedTracePoints(table, ftrace);
+                                   Tracefs* tracefs) {
+  auto tracepoints = GetPredefinedTracePoints(table, tracefs);
 
-  bool generic_enable = ftrace->IsGenericSetEventWritable();
+  bool generic_enable = tracefs->IsGenericSetEventWritable();
 
   std::map<std::string, base::FlatSet<GroupAndName>> accessible_tracepoints;
   for (const auto& [category, events] : tracepoints) {
     base::FlatSet<GroupAndName> accessible_events;
     for (const auto& event : events) {
       if (generic_enable
-              ? ftrace->IsEventFormatReadable(event.group(), event.name())
-              : ftrace->IsEventAccessible(event.group(), event.name())) {
+              ? tracefs->IsEventFormatReadable(event.group(), event.name())
+              : tracefs->IsEventAccessible(event.group(), event.name())) {
         accessible_events.insert(event);
       }
     }

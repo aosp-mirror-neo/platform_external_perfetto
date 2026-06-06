@@ -22,6 +22,7 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -31,6 +32,7 @@
 #include "perfetto/base/export.h"
 #include "perfetto/base/logging.h"
 #include "perfetto/tracing/backend_type.h"
+#include "perfetto/tracing/buffer_exhausted_policy.h"
 #include "perfetto/tracing/core/forward_decls.h"
 #include "perfetto/tracing/internal/in_process_tracing_backend.h"
 #include "perfetto/tracing/internal/system_tracing_backend.h"
@@ -152,6 +154,12 @@ struct TracingInitArgs {
   // event tracks for the same thread.
   bool disallow_merging_with_system_tracks = false;
 
+  // [Optional] Sets the default buffer exhausted policy for TrackEvent.
+  // Defaults to kDrop. When set to kStall, the calling thread will block
+  // when the shared memory buffer is full instead of dropping trace data.
+  BufferExhaustedPolicy track_event_buffer_exhausted_policy =
+      BufferExhaustedPolicy::kDrop;
+
   // If set, this function will be called by the producer client to create a
   // socket for connection to the system service. The function takes one
   // argument: a callback that takes an open file descriptor. The function
@@ -162,6 +170,13 @@ struct TracingInitArgs {
   // inside a sandbox and can't create sockets directly.
   // Not yet supported for consumer connections currently.
   CreateSocketAsync create_socket_async = nullptr;
+
+  // [Optional] Specifies a custom track uuid for the current current. If
+  // specified, perfetto::ProcessTrack::Current().uuid will have this value. The
+  // value provided must be unique among all processes. When not specified, the
+  // perfetto::ProcessTrack::Current().uuid is chosen automatically based on
+  // PID, start time and a random source.
+  std::optional<uint64_t> process_uuid = std::nullopt;
 
  protected:
   friend class Tracing;

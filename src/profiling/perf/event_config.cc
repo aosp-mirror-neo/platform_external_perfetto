@@ -26,6 +26,8 @@
 #include <unwindstack/Regs.h>
 
 #include "perfetto/base/flat_set.h"
+#include "perfetto/ext/base/file_utils.h"
+#include "perfetto/ext/base/string_utils.h"
 #include "perfetto/ext/base/utils.h"
 #include "protos/perfetto/common/perf_events.gen.h"
 #include "protos/perfetto/config/profiling/perf_event_config.gen.h"
@@ -84,6 +86,20 @@ std::optional<uint32_t> ParseTracepointAndResolveId(
   return std::make_optional(tracepoint_id);
 }
 
+std::optional<uint32_t> ReadPmuTypeFromSysfs(const std::string& pmu_name) {
+  if (pmu_name.empty())
+    return std::nullopt;
+  if (base::Contains(pmu_name, '/') || base::StartsWith(pmu_name, ".."))
+    return std::nullopt;
+
+  std::string type_path = "/sys/bus/event_source/devices/" + pmu_name + "/type";
+  std::string buf;
+  if (!base::ReadFile(type_path, &buf))
+    return std::nullopt;
+
+  return base::StringToUInt32(base::TrimWhitespace(buf));
+}
+
 // |T| is either gen::PerfEventConfig or gen::PerfEventConfig::Scope.
 // Note: the semantics of target_cmdline and exclude_cmdline were changed since
 // their original introduction. They used to be put through a canonicalization
@@ -119,7 +135,7 @@ constexpr bool IsPowerOfTwo(size_t v) {
 // returns |std::nullopt| if the input is invalid.
 std::optional<uint32_t> ChooseActualRingBufferPages(uint32_t config_value) {
   if (!config_value) {
-    static_assert(IsPowerOfTwo(kDefaultDataPagesPerRingBuffer), "");
+    static_assert(IsPowerOfTwo(kDefaultDataPagesPerRingBuffer));
     return std::make_optional(kDefaultDataPagesPerRingBuffer);
   }
 
@@ -243,36 +259,91 @@ int32_t ToClockId(protos::gen::PerfEvents::PerfClock pb_enum) {
   }
 }
 
+PerfCounter WithEventModifiers(
+    PerfCounter counter,
+    const std::vector<protos::gen::PerfEvents::PerfEvents::EventModifier>&
+        modifiers) {
+  using protos::gen::PerfEvents;
+  bool include_user = false;
+  bool include_kernel = false;
+  bool include_hv = false;
+  bool has_counting_scope = false;
+
+  for (const auto& m : modifiers) {
+    switch (static_cast<int>(m)) {  // cast to pacify -Wswitch-enum
+      case PerfEvents::EVENT_MODIFIER_COUNT_USERSPACE:
+        include_user = true;
+        has_counting_scope = true;
+        break;
+      case PerfEvents::EVENT_MODIFIER_COUNT_KERNEL:
+        include_kernel = true;
+        has_counting_scope = true;
+        break;
+      case PerfEvents::EVENT_MODIFIER_COUNT_HYPERVISOR:
+        include_hv = true;
+        has_counting_scope = true;
+        break;
+      default:
+        break;
+    }
+  }
+
+  if (has_counting_scope) {
+    counter.attr_exclude_user = !include_user;
+    counter.attr_exclude_kernel = !include_kernel;
+    counter.attr_exclude_hv = !include_hv;
+  }
+
+  return counter;
+}
+
 // Build a singular event from an event description provided by either
-// a PerfEvents::Timebase or a FollowerEvent materialized by the
-// polymorphic parameter event_desc.
+// a PerfEvents::Timebase or a FollowerEvent.
 template <typename T>
 std::optional<PerfCounter> MakePerfCounter(
     const EventConfig::tracepoint_id_fn_t& tracepoint_id_lookup,
     const std::string& name,
     const T& event_desc) {
-  if (event_desc.has_counter()) {
-    auto maybe_counter = ToPerfCounter(name, event_desc.counter());
-    if (!maybe_counter)
-      return std::nullopt;
-    return maybe_counter;
-  } else if (event_desc.has_tracepoint()) {
-    const auto& tracepoint_pb = event_desc.tracepoint();
-    std::optional<uint32_t> maybe_id =
-        ParseTracepointAndResolveId(tracepoint_pb, tracepoint_id_lookup);
-    if (!maybe_id)
-      return std::nullopt;
-    return PerfCounter::Tracepoint(name, tracepoint_pb.name(),
-                                   tracepoint_pb.filter(), *maybe_id);
-  } else if (event_desc.has_raw_event()) {
-    const auto& raw = event_desc.raw_event();
-    return PerfCounter::RawEvent(name, raw.type(), raw.config(), raw.config1(),
-                                 raw.config2());
-  } else {
-    return PerfCounter::BuiltinCounter(
-        name, protos::gen::PerfEvents::PerfEvents::SW_CPU_CLOCK,
-        PERF_TYPE_SOFTWARE, PERF_COUNT_SW_CPU_CLOCK);
-  }
+  auto build_counter_without_modifiers = [&]() -> std::optional<PerfCounter> {
+    if (event_desc.has_counter()) {
+      return ToPerfCounter(name, event_desc.counter());
+    } else if (event_desc.has_tracepoint()) {
+      const auto& tracepoint_pb = event_desc.tracepoint();
+      std::optional<uint32_t> maybe_id =
+          ParseTracepointAndResolveId(tracepoint_pb, tracepoint_id_lookup);
+      if (!maybe_id)
+        return std::nullopt;
+      return PerfCounter::Tracepoint(name, tracepoint_pb.name(),
+                                     tracepoint_pb.filter(), *maybe_id);
+    } else if (event_desc.has_raw_event()) {
+      const auto& raw = event_desc.raw_event();
+      if (!raw.pmu_name().empty() && raw.has_type()) {
+        PERFETTO_ELOG("raw_event cannot specify both type and pmu_name.");
+        return std::nullopt;
+      }
+      std::optional<uint32_t> raw_type =
+          raw.has_type() ? std::make_optional(raw.type())
+                         : ReadPmuTypeFromSysfs(raw.pmu_name());
+      if (!raw_type) {
+        PERFETTO_ELOG(
+            "Failed to resolve raw_event.pmu_name to a type value. Ensure that "
+            "the profiler process has permissions to read from sysfs.");
+        return std::nullopt;
+      }
+      return PerfCounter::RawEvent(name, *raw_type, raw.config(), raw.config1(),
+                                   raw.config2());
+    } else {
+      return PerfCounter::BuiltinCounter(
+          name, protos::gen::PerfEvents::PerfEvents::SW_CPU_CLOCK,
+          PERF_TYPE_SOFTWARE, PERF_COUNT_SW_CPU_CLOCK);
+    }
+  };
+
+  std::optional<PerfCounter> counter = build_counter_without_modifiers();
+  if (!counter)
+    return std::nullopt;
+
+  return WithEventModifiers(counter.value(), event_desc.modifiers());
 }
 
 bool IsSupportedUnwindMode(
@@ -283,6 +354,7 @@ bool IsSupportedUnwindMode(
     case PerfEventConfig::UNWIND_SKIP:
     case PerfEventConfig::UNWIND_DWARF:
     case PerfEventConfig::UNWIND_FRAME_POINTER:
+    case PerfEventConfig::UNWIND_KERNEL_FRAME_POINTER:
       return true;
     default:
       return false;
@@ -398,6 +470,9 @@ std::optional<EventConfig> EventConfig::CreatePolling(
   pe.config = timebase_event.attr_config;
   pe.config1 = timebase_event.attr_config1;
   pe.config2 = timebase_event.attr_config2;
+  pe.exclude_user = timebase_event.attr_exclude_user;
+  pe.exclude_kernel = timebase_event.attr_exclude_kernel;
+  pe.exclude_hv = timebase_event.attr_exclude_hv;
 
   // Include all counters in the group when reading the timebase. Always set
   // this option as it changes the layout of the data returned by the read
@@ -417,6 +492,9 @@ std::optional<EventConfig> EventConfig::CreatePolling(
     pe_follower.config = e.attr_config;
     pe_follower.config1 = e.attr_config1;
     pe_follower.config2 = e.attr_config2;
+    pe_follower.exclude_user = e.attr_exclude_user;
+    pe_follower.exclude_kernel = e.attr_exclude_kernel;
+    pe_follower.exclude_hv = e.attr_exclude_hv;
     pe_follower.sample_type = pe.sample_type;
 
     pe_followers.push_back(pe_follower);
@@ -556,6 +634,9 @@ std::optional<EventConfig> EventConfig::CreateSampling(
   pe.config = timebase_event.attr_config;
   pe.config1 = timebase_event.attr_config1;
   pe.config2 = timebase_event.attr_config2;
+  pe.exclude_user = timebase_event.attr_exclude_user;
+  pe.exclude_kernel = timebase_event.attr_exclude_kernel;
+  pe.exclude_hv = timebase_event.attr_exclude_hv;
   if (sampling_frequency) {
     pe.freq = true;
     pe.sample_freq = sampling_frequency;
@@ -569,7 +650,14 @@ std::optional<EventConfig> EventConfig::CreateSampling(
   pe.clockid = ToClockId(pb_config.timebase().timestamp_clock());
   pe.use_clockid = true;
 
-  if (IsUserFramesEnabled(unwind_mode)) {
+  // UNWIND_KERNEL_FRAME_POINTER asks the kernel to walk the userspace frame
+  // pointer chain, returning the result via PERF_SAMPLE_CALLCHAIN. In this mode
+  // we do not request the user stack/regs, since no userspace unwinding will be
+  // performed.
+  bool kernel_unwinds_user_frames =
+      unwind_mode == protos::gen::PerfEventConfig::UNWIND_KERNEL_FRAME_POINTER;
+
+  if (IsUserFramesEnabled(unwind_mode) && !kernel_unwinds_user_frames) {
     pe.sample_type |= PERF_SAMPLE_STACK_USER | PERF_SAMPLE_REGS_USER;
     // PERF_SAMPLE_STACK_USER:
     // Needs to be < ((u16)(~0u)), and have bottom 8 bits clear.
@@ -581,9 +669,10 @@ std::optional<EventConfig> EventConfig::CreateSampling(
     pe.sample_regs_user =
         PerfUserRegsMaskForArch(unwindstack::Regs::CurrentArch());
   }
-  if (kernel_frames) {
+  if (kernel_frames || kernel_unwinds_user_frames) {
     pe.sample_type |= PERF_SAMPLE_CALLCHAIN;
-    pe.exclude_callchain_user = true;
+    pe.exclude_callchain_kernel = !kernel_frames;
+    pe.exclude_callchain_user = !kernel_unwinds_user_frames;
   }
 
   // Additional counters to include whenever the timebase is sampled, each
@@ -602,6 +691,9 @@ std::optional<EventConfig> EventConfig::CreateSampling(
     pe_follower.config = e.attr_config;
     pe_follower.config1 = e.attr_config1;
     pe_follower.config2 = e.attr_config2;
+    pe_follower.exclude_user = e.attr_exclude_user;
+    pe_follower.exclude_kernel = e.attr_exclude_kernel;
+    pe_follower.exclude_hv = e.attr_exclude_hv;
     // Some arguments must match the timebase:
     pe_follower.sample_type = pe.sample_type;
     pe_follower.clockid = pe.clockid;
@@ -629,6 +721,7 @@ bool EventConfig::IsUserFramesEnabled(
     // almost always what the user wants.
     case PerfEventConfig::UNWIND_DWARF:
     case PerfEventConfig::UNWIND_FRAME_POINTER:
+    case PerfEventConfig::UNWIND_KERNEL_FRAME_POINTER:
       return true;
     case PerfEventConfig::UNWIND_SKIP:
       return false;

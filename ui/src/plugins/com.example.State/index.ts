@@ -12,11 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import {createStore, Store} from '../../base/store';
+import {createStore, type Store} from '../../base/store';
 import {exists} from '../../base/utils';
-import {Trace} from '../../public/trace';
-import {PerfettoPlugin} from '../../public/plugin';
-import {addQueryResultsTab} from '../../components/query_table/query_result_tab';
+import type {Trace} from '../../public/trace';
+import type {PerfettoPlugin} from '../../public/plugin';
+import QueryPagePlugin from '../dev.perfetto.QueryPage';
 
 interface State {
   counter: number;
@@ -26,6 +26,7 @@ interface State {
 // permalink.
 export default class implements PerfettoPlugin {
   static readonly id = 'com.example.State';
+  static readonly dependencies = [QueryPagePlugin];
   private store: Store<State> = createStore({counter: 0});
 
   private migrate(initialState: unknown): State {
@@ -42,15 +43,16 @@ export default class implements PerfettoPlugin {
   }
 
   async onTraceLoad(ctx: Trace): Promise<void> {
-    this.store = ctx.mountStore((init: unknown) => this.migrate(init));
-    ctx.trash.use(this.store);
+    this.store = ctx.mountStore('com.example.SkeletonStore', (init: unknown) =>
+      this.migrate(init),
+    );
 
     ctx.commands.registerCommand({
-      id: 'com.example.ExampleState#ShowCounter',
+      id: 'com.example.ShowCounter',
       name: 'Show ExampleState counter',
       callback: () => {
         const counter = this.store.state.counter;
-        addQueryResultsTab(ctx, {
+        ctx.plugins.getPlugin(QueryPagePlugin).addQueryResultsTab({
           query: `SELECT ${counter} as counter;`,
           title: `Show counter ${counter}`,
         });

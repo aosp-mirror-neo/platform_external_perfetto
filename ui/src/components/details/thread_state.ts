@@ -13,8 +13,9 @@
 // limitations under the License.
 
 import m from 'mithril';
-import {duration, TimeSpan} from '../../base/time';
-import {Engine} from '../../trace_processor/engine';
+import type {duration, TimeSpan} from '../../base/time';
+import type {Trace} from '../../public/trace';
+import type {Engine} from '../../trace_processor/engine';
 import {
   LONG,
   NUM_NULL,
@@ -23,7 +24,7 @@ import {
 } from '../../trace_processor/query_result';
 import {TreeNode} from '../../widgets/tree';
 import {DurationWidget} from '../widgets/duration';
-import {Utid} from '../sql_utils/core_types';
+import type {Utid} from '../sql_utils/core_types';
 
 // An individual node of the thread state breakdown tree.
 class Node {
@@ -116,30 +117,40 @@ export async function breakDownIntervalByThreadState(
   };
 }
 
-function renderChildren(node: Node, totalDur: duration): m.Child[] {
+function renderChildren(
+  trace: Trace,
+  node: Node,
+  totalDur: duration,
+): m.Child[] {
   const res = Array.from(node.children.entries()).map(([name, child]) =>
-    renderNode(child, name, totalDur),
+    renderNode(trace, child, name, totalDur),
   );
   return res;
 }
 
-function renderNode(node: Node, name: string, totalDur: duration): m.Child {
+function renderNode(
+  trace: Trace,
+  node: Node,
+  name: string,
+  totalDur: duration,
+): m.Child {
   const durPercent = (100 * Number(node.dur)) / Number(totalDur);
   return m(
     TreeNode,
     {
       left: name,
       right: [
-        m(DurationWidget, {dur: node.dur}),
+        m(DurationWidget, {trace, dur: node.dur}),
         ` (${durPercent.toFixed(2)}%)`,
       ],
       startsCollapsed: node.startsCollapsed,
     },
-    renderChildren(node, totalDur),
+    renderChildren(trace, node, totalDur),
   );
 }
 
 interface BreakdownByThreadStateTreeNodeAttrs {
+  trace: Trace;
   dur: duration;
   data: BreakdownByThreadState;
 }
@@ -149,6 +160,6 @@ export class BreakdownByThreadStateTreeNode
   implements m.ClassComponent<BreakdownByThreadStateTreeNodeAttrs>
 {
   view({attrs}: m.Vnode<BreakdownByThreadStateTreeNodeAttrs>): m.Child[] {
-    return renderChildren(attrs.data.root, attrs.dur);
+    return renderChildren(attrs.trace, attrs.data.root, attrs.dur);
   }
 }

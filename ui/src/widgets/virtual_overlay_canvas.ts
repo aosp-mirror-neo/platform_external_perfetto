@@ -29,12 +29,17 @@
  * - Calls a callback whenever the canvas needs to be redrawn.
  */
 
+import './virtual_overlay_canvas.scss';
 import m from 'mithril';
 import {DisposableStack} from '../base/disposable_stack';
 import {findRef, toHTMLElement} from '../base/dom_utils';
-import {Rect2D, Size2D} from '../base/geom';
-import {assertExists} from '../base/logging';
+import type {Rect2D, Size2D} from '../base/geom';
+import {assertExists} from '../base/assert';
 import {VirtualCanvas} from '../base/virtual_canvas';
+import {WebGLRenderer} from '../base/gl/webgl_renderer';
+import {Canvas2DRenderer} from '../base/canvas2d_renderer';
+import type {Renderer} from '../base/renderer';
+import type {HTMLAttrs} from './common';
 
 const CANVAS_CONTAINER_REF = 'canvas-container';
 const CANVAS_OVERDRAW_PX = 300;
@@ -44,16 +49,40 @@ export interface VirtualOverlayCanvasDrawContext {
   // Canvas rendering context.
   readonly ctx: CanvasRenderingContext2D;
 
+  // The virtual canvas DOM element.
+  readonly dom: Element;
+
   // The size of the virtual canvas element.
   readonly virtualCanvasSize: Size2D;
 
   // The rect of the actual canvas W.R.T to the virtual canvas element.
+  // Includes overdraw area for smooth scrolling.
   readonly canvasRect: Rect2D;
+
+  // The rect of the visible viewport W.R.T to the virtual canvas element.
+  // Does not include overdraw area.
+  readonly viewportRect: Rect2D;
+
+  // Renderer for drawing primitives. This is either a WebGLRenderer (when
+  // WebGL is enabled and available) or a Canvas2DRenderer fallback.
+  // The renderer is reused across frames - do not store references to it.
+  readonly renderer: Renderer;
 }
 
 export type Overflow = 'hidden' | 'visible' | 'auto';
 
-export interface VirtualOverlayCanvasAttrs {
+// Imperative handle for controlling a VirtualOverlayCanvas. Handed to the
+// parent via the `onMount` callback.
+export interface VirtualOverlayCanvasApi {
+  // Redraw the canvas synchronously.
+  redrawCanvas(): void;
+
+  // Set the scroll position of the scrolling container. Either axis may be
+  // omitted to leave it unchanged. The browser clamps to the valid range.
+  scrollTo(opts: {x?: number; y?: number}): void;
+}
+
+export interface VirtualOverlayCanvasAttrs extends HTMLAttrs {
   // Additional class names applied to the root element.
   readonly className?: string;
 
@@ -73,10 +102,19 @@ export interface VirtualOverlayCanvasAttrs {
   // Default: false.
   readonly disableCanvasRedrawOnMithrilUpdates?: boolean;
 
-  // Called when the canvas is mounted. The passed redrawCanvas() function can
-  // be called to redraw the canvas synchronously at any time. Any returned
-  // disposable will be disposed of when the component is removed.
-  onMount?(redrawCanvas: () => void): Disposable | void;
+  // Called when the canvas is mounted. The passed api object exposes
+  // imperative methods for controlling the canvas. Any returned disposable
+  // will be disposed of when the component is removed.
+  onMount?(api: VirtualOverlayCanvasApi): Disposable | void;
+
+  // Override styles from base interface, only allowing object type styles
+  // rather than strings.
+  style?: Partial<CSSStyleDeclaration>;
+
+  // Enable a second canvas for WebGL rendering. When enabled, webglCanvas and
+  // webglCtx will be provided in the draw context.
+  // Default: false.
+  readonly enableWebGL?: boolean;
 }
 
 function getScrollAxesFromOverflow(x: Overflow, y: Overflow) {
@@ -102,19 +140,29 @@ export class VirtualOverlayCanvas
   private ctx?: CanvasRenderingContext2D;
   private virtualCanvas?: VirtualCanvas;
   private attrs?: VirtualOverlayCanvasAttrs;
+  private webglCanvas?: HTMLCanvasElement;
+  private webglRenderer?: WebGLRenderer;
+  private dom?: Element;
 
   view({attrs, children}: m.CVnode<VirtualOverlayCanvasAttrs>) {
     this.attrs = attrs;
-    const {overflowX = 'visible', overflowY = 'visible'} = attrs;
+    const {
+      overflowX = 'visible',
+      overflowY = 'visible',
+      style = {},
+      ...rest
+    } = attrs;
 
     return m(
       '.pf-virtual-overlay-canvas', // The scrolling container
       {
         className: attrs.className,
         style: {
+          ...style,
           overflowX,
           overflowY,
         },
+        ...rest,
       },
       m(
         '.pf-virtual-overlay-canvas__content', // Container for scrolling element, used for sizing the canvas
@@ -130,6 +178,7 @@ export class VirtualOverlayCanvas
   }
 
   oncreate({attrs, dom}: m.CVnodeDOM<VirtualOverlayCanvasAttrs>) {
+    this.dom = dom;
     const canvasContainerElement = toHTMLElement(
       assertExists(findRef(dom, CANVAS_CONTAINER_REF)),
     );
@@ -149,6 +198,32 @@ export class VirtualOverlayCanvas
     // Create the canvas rendering context
     this.ctx = assertExists(virtualCanvas.canvasElement.getContext('2d'));
 
+    // Create WebGL canvas if enabled
+    if (attrs.enableWebGL) {
+      this.webglCanvas = document.createElement('canvas');
+      this.webglCanvas.style.position = 'absolute';
+      this.webglCanvas.style.pointerEvents = 'none';
+      // Insert before the 2D canvas so WebGL renders underneath
+      canvasContainerElement.insertBefore(
+        this.webglCanvas,
+        virtualCanvas.canvasElement,
+      );
+      this.trash.defer(() => {
+        if (this.webglCanvas?.parentElement) {
+          this.webglCanvas.parentElement.removeChild(this.webglCanvas);
+        }
+      });
+
+      const webglCtx = this.webglCanvas.getContext('webgl2', {
+        alpha: true,
+        premultipliedAlpha: true,
+        antialias: true,
+      });
+      if (webglCtx) {
+        this.webglRenderer = new WebGLRenderer(this.ctx, webglCtx);
+      }
+    }
+
     // When the container resizes, we might need to resize the canvas. This can
     // be slow so we don't want to do it every render cycle. VirtualCanvas will
     // tell us when we need to do this.
@@ -156,16 +231,55 @@ export class VirtualOverlayCanvas
       const dpr = window.devicePixelRatio;
       canvas.width = width * dpr;
       canvas.height = height * dpr;
+
+      // Resize WebGL canvas to match
+      if (this.webglCanvas && this.webglRenderer) {
+        this.webglCanvas.width = width * dpr;
+        this.webglCanvas.height = height * dpr;
+        this.webglCanvas.style.width = `${width}px`;
+        this.webglCanvas.style.height = `${height}px`;
+        this.webglRenderer.gl.viewport(0, 0, width * dpr, height * dpr);
+      }
     });
+
+    // Manually sync WebGL canvas size since the initial ResizeObserver callback
+    // fired before the listener was set (during VirtualCanvas construction).
+    if (this.webglCanvas && this.webglRenderer) {
+      const canvasRect = virtualCanvas.canvasRect;
+      const dpr = window.devicePixelRatio;
+      this.webglCanvas.width = canvasRect.width * dpr;
+      this.webglCanvas.height = canvasRect.height * dpr;
+      this.webglCanvas.style.width = `${canvasRect.width}px`;
+      this.webglCanvas.style.height = `${canvasRect.height}px`;
+      this.webglRenderer.gl.viewport(
+        0,
+        0,
+        canvasRect.width * dpr,
+        canvasRect.height * dpr,
+      );
+    }
 
     // Whenever the canvas changes size or moves around (e.g. when scrolling),
     // we'll need to trigger a re-render to keep canvas content aligned with the
     // DOM elements underneath.
     virtualCanvas.setLayoutShiftListener(() => {
+      // Keep WebGL canvas in sync with 2D canvas position
+      if (this.webglCanvas) {
+        const canvasRect = virtualCanvas.canvasRect;
+        this.webglCanvas.style.transform = `translate(${canvasRect.left}px, ${canvasRect.top}px)`;
+      }
       this.redrawCanvas();
     });
 
-    const disposable = attrs.onMount?.(this.redrawCanvas.bind(this));
+    const scrollEl = toHTMLElement(dom);
+    const api: VirtualOverlayCanvasApi = {
+      redrawCanvas: this.redrawCanvas.bind(this),
+      scrollTo: ({x, y}) => {
+        if (x !== undefined) scrollEl.scrollLeft = x;
+        if (y !== undefined) scrollEl.scrollTop = y;
+      },
+    };
+    const disposable = attrs.onMount?.(api);
     disposable && this.trash.use(disposable);
 
     !attrs.disableCanvasRedrawOnMithrilUpdates && this.redrawCanvas();
@@ -182,29 +296,39 @@ export class VirtualOverlayCanvas
   private redrawCanvas() {
     const ctx = assertExists(this.ctx);
     const virtualCanvas = assertExists(this.virtualCanvas);
+    const attrs = assertExists(this.attrs);
+    const containerElement = assertExists(this.dom);
+
+    // Create the appropriate renderer: WebGLRenderer if available, otherwise
+    // Canvas2DRenderer as fallback.
+    const renderer: Renderer = this.webglRenderer ?? new Canvas2DRenderer(ctx);
 
     // Reset & clear canvas
-    ctx.resetTransform();
-    ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height);
+    renderer.resetTransform();
+    renderer.clear();
 
-    // Adjust scaling according pixel ratio. This makes sure the canvas remains
-    // sharp on high DPI screens.
+    // Offse by the virtual canvas position and scale by device pixel ratio
     const dpr = window.devicePixelRatio;
-    ctx.scale(dpr, dpr);
+    using _transform = renderer.pushTransform({
+      scaleX: dpr,
+      scaleY: dpr,
+    });
+    using _scale = renderer.pushTransform({
+      offsetX: -virtualCanvas.canvasRect.left,
+      offsetY: -virtualCanvas.canvasRect.top,
+    });
 
-    // Align canvas rendering offset with the canvas container, not the actual
-    // canvas. This means we can ignore the fact that we are using a virtual
-    // canvas and just render assuming (0, 0) is at the top left of the canvas
-    // container.
-    ctx.translate(
-      -virtualCanvas.canvasRect.left,
-      -virtualCanvas.canvasRect.top,
-    );
-
-    assertExists(this.attrs).onCanvasRedraw?.({
+    // Call the user-provided draw callback to render into the canvas
+    attrs.onCanvasRedraw?.({
+      dom: containerElement,
       ctx,
       virtualCanvasSize: virtualCanvas.size,
       canvasRect: virtualCanvas.canvasRect,
+      viewportRect: virtualCanvas.viewportRect,
+      renderer,
     });
+
+    // Also flush WebGL draw calls (this is distinct from the flush above).
+    this.webglRenderer?.gl.flush();
   }
 }

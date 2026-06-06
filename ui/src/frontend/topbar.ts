@@ -12,16 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import './topbar.scss';
 import m from 'mithril';
-import {Popup, PopupPosition} from '../widgets/popup';
-import {assertFalse} from '../base/logging';
-import {OmniboxMode} from '../core/omnibox_manager';
-import {AppImpl} from '../core/app_impl';
-import {TraceImpl, TraceImplAttrs} from '../core/trace_impl';
 import {classNames} from '../base/classnames';
-import {Button} from '../widgets/button';
+import {assertFalse} from '../base/assert';
+import {AppImpl} from '../core/app_impl';
+import {OmniboxMode} from '../core/omnibox_manager';
 import {Router} from '../core/router';
+import type {TraceImpl, TraceImplAttrs} from '../core/trace_impl';
+import type {SidePanelManagerImpl} from '../core/side_panel_manager';
+import {Button} from '../widgets/button';
 import {Intent} from '../widgets/common';
+import {Popup, PopupPosition} from '../widgets/popup';
+import {Omnibox} from './omnibox';
 
 class TraceErrorIcon implements m.ClassComponent<TraceImplAttrs> {
   private tracePopupErrorDismissed = false;
@@ -70,22 +73,50 @@ class TraceErrorIcon implements m.ClassComponent<TraceImplAttrs> {
 }
 
 export interface TopbarAttrs {
-  omnibox: m.Children;
-  trace?: TraceImpl;
+  readonly trace?: TraceImpl;
+}
+
+function renderSidePanelToggle(mgr: SidePanelManagerImpl): m.Children {
+  const hasTabs = mgr.registeredTabs.length > 0;
+  if (!hasTabs) return undefined;
+  return m(Button, {
+    icon: 'dock_to_left',
+    title: 'Toggle sidebar',
+    active: mgr.visible,
+    iconFilled: mgr.visible,
+    className: classNames('pf-topbar__side-panel-btn'),
+    onclick: () => {
+      if (mgr.visible) {
+        mgr.visible = false;
+      } else {
+        // If no tab is open, show the first registered one.
+        if (!mgr.currentTabUri && mgr.registeredTabs.length > 0) {
+          mgr.showTab(mgr.registeredTabs[0].uri);
+        } else {
+          mgr.visible = true;
+        }
+      }
+    },
+  });
 }
 
 export class Topbar implements m.ClassComponent<TopbarAttrs> {
   view({attrs}: m.Vnode<TopbarAttrs>) {
-    const {omnibox, trace} = attrs;
+    const {trace} = attrs;
+    const app = AppImpl.instance;
     return m(
       '.pf-topbar',
       {
         className: classNames(
-          !AppImpl.instance.sidebar.visible && 'pf-topbar--hide-sidebar',
+          !app.sidebar.visible && 'pf-topbar--hide-sidebar',
         ),
       },
-      omnibox,
-      trace && m(TraceErrorIcon, {trace}),
+      m(Omnibox, {trace}),
+      m(
+        '.pf-topbar__right',
+        trace && m(TraceErrorIcon, {trace}),
+        renderSidePanelToggle(app.sidePanel),
+      ),
     );
   }
 }

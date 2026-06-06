@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import {PerfettoPlugin} from '../../public/plugin';
-import {TrackNode, Workspace} from '../../public/workspace';
+import type {PerfettoPlugin} from '../../public/plugin';
+import {TrackNode, type Workspace} from '../../public/workspace';
 
 // Type indicating the standard groups supported by this plugin.
 export type StandardGroup =
@@ -35,8 +35,7 @@ export default class implements PerfettoPlugin {
   static readonly id = 'dev.perfetto.StandardGroups';
 
   private readonly groups: Record<StandardGroup, TrackNode> = {
-    // Expand this group by default
-    USER_INTERACTION: makeGroupNode('User Interaction', false),
+    USER_INTERACTION: makeGroupNode('User Interaction'),
     THERMALS: makeGroupNode('Thermals'),
     POWER: makeGroupNode('Power'),
     CPU: makeGroupNode('CPU'),

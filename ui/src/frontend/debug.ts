@@ -15,24 +15,24 @@
 import {produce} from 'immer';
 import m from 'mithril';
 import {raf} from '../core/raf_scheduler';
-import {globals} from './globals';
-import {App} from '../public/app';
+import type {App} from '../public/app';
 import {AppImpl} from '../core/app_impl';
+import z from 'zod';
 
 declare global {
   interface Window {
     m: typeof m;
     app: App;
-    globals: typeof globals;
     produce: typeof produce;
     raf: typeof raf;
+    z: typeof z;
   }
 }
 
 export function registerDebugGlobals() {
   window.m = m;
   window.app = AppImpl.instance;
-  window.globals = globals;
   window.produce = produce;
   window.raf = raf;
+  window.z = z;
 }

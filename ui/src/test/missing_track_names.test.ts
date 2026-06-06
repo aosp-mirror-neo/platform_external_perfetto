@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import {test, Page} from '@playwright/test';
+import {test, type Page} from '@playwright/test';
 import {PerfettoTestHelper} from './perfetto_ui_test_helper';
 
 test.describe.configure({mode: 'serial'});
@@ -27,5 +27,7 @@ test.beforeAll(async ({browser}, _testInfo) => {
 });
 
 test('trace loaded', async () => {
-  await pth.waitForIdleAndScreenshot('trace_loaded.png');
+  await pth.waitForIdleAndScreenshot('trace_loaded.png', {
+    locator: page.locator('.pf-timeline-page__timeline'),
+  });
 });

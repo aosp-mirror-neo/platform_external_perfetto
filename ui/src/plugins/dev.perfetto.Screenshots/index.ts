@@ -12,10 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import './styles.scss';
 import {TrackNode} from '../../public/workspace';
 import {NUM} from '../../trace_processor/query_result';
-import {Trace} from '../../public/trace';
-import {PerfettoPlugin} from '../../public/plugin';
+import type {Trace} from '../../public/trace';
+import type {PerfettoPlugin} from '../../public/plugin';
 import {createScreenshotsTrack} from './screenshots_track';
 
 export default class implements PerfettoPlugin {
@@ -40,7 +41,7 @@ export default class implements PerfettoPlugin {
         name: 'Screenshots',
         sortOrder: -60,
       });
-      ctx.workspace.addChildInOrder(trackNode);
+      ctx.defaultWorkspace.addChildInOrder(trackNode);
     }
   }
 }

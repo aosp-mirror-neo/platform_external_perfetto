@@ -12,15 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import {ColumnDef, Sorting} from '../../components/aggregation';
 import {
-  Aggregation,
-  Aggregator,
+  type AggregatePivotModel,
+  type Aggregation,
+  type Aggregator,
   createIITable,
   selectTracksAndGetDataset,
 } from '../../components/aggregation_adapter';
-import {AreaSelection} from '../../public/selection';
-import {Engine} from '../../trace_processor/engine';
+import type {AreaSelection} from '../../public/selection';
+import type {Engine} from '../../trace_processor/engine';
 import {LONG, NUM, STR} from '../../trace_processor/query_result';
 
 export const ACTUAL_FRAMES_SLICE_TRACK_KIND = 'ActualFramesSliceTrack';
@@ -54,12 +54,8 @@ export class FrameSelectionAggregator implements Aggregator {
           create or replace perfetto table ${this.id} as
           select
             jank_type,
-            count(1) as occurrences,
-            min(dur) as minDur,
-            avg(dur) as meanDur,
-            max(dur) as maxDur
+            dur
           from (${iiTable.name})
-          group by jank_type
         `);
 
         return {
@@ -73,36 +69,42 @@ export class FrameSelectionAggregator implements Aggregator {
     return 'Frames';
   }
 
-  getDefaultSorting(): Sorting {
-    return {column: 'occurrences', direction: 'DESC'};
-  }
-
-  getColumnDefinitions(): ColumnDef[] {
-    return [
-      {
-        title: 'Jank Type',
-        columnId: 'jank_type',
-      },
-      {
-        title: 'Min duration',
-        formatHint: 'DURATION_NS',
-        columnId: 'minDur',
-      },
-      {
-        title: 'Max duration',
-        formatHint: 'DURATION_NS',
-        columnId: 'maxDur',
-      },
-      {
-        title: 'Mean duration',
-        formatHint: 'DURATION_NS',
-        columnId: 'meanDur',
-      },
-      {
-        title: 'Occurrences',
-        columnId: 'occurrences',
-        sum: true,
-      },
-    ];
+  getColumnDefinitions(): AggregatePivotModel {
+    return {
+      groupBy: [{id: 'jank_type', field: 'jank_type'}],
+      aggregates: [
+        {
+          id: 'count',
+          function: 'COUNT',
+          sort: 'DESC',
+        },
+        {
+          id: 'dur_min',
+          field: 'dur',
+          function: 'MIN',
+        },
+        {
+          id: 'dur_max',
+          field: 'dur',
+          function: 'MAX',
+        },
+        {
+          id: 'dur_avg',
+          field: 'dur',
+          function: 'AVG',
+        },
+      ],
+      columns: [
+        {
+          title: 'Jank Type',
+          columnId: 'jank_type',
+        },
+        {
+          title: 'Duration',
+          formatHint: 'DURATION_NS',
+          columnId: 'dur',
+        },
+      ],
+    };
   }
 }

@@ -26,10 +26,20 @@ Instrumentation][atrace-ds] for details.
 TIP: The code from these examples is also available
 [in the repository](/examples/sdk/README.md).
 
-To start using the Client API, first check out the latest SDK release:
+To start using the Client API, first download the SDK source files from the latest Perfetto release:
+1) Visit https://github.com/google/perfetto/releases/latest
+2) Download perfetto-cpp-sdk-src.zip and extract the files to sdk/perfetto
+   directory
+
+Alternatively, for development purposes, you can generate them using
+`tools/gen_amalgamated --output sdk/perfetto`.
+
+Then, build using CMake:
 
 ```bash
-git clone https://github.com/google/perfetto.git -b v50.1
+cd examples/sdk
+cmake -B build
+cmake --build build
 ```
 
 The SDK consists of two files, `sdk/perfetto.h` and `sdk/perfetto.cc`. These are
@@ -93,6 +103,31 @@ int main(int argc, char** argv) {
 ```
 
 You are now ready to instrument your app with trace events.
+
+## Optional features
+
+The amalgamated SDK ships two optional features. They are off by default;
+opt in by dropping a header named `perfetto_sdk_config.h` on the SDK's
+include path and defining the matching macro inside it:
+
+```C++
+// perfetto_sdk_config.h
+#define PERFETTO_SDK_ENABLE_ZLIB 1   // optional
+#define PERFETTO_SDK_ENABLE_RE2  1   // optional
+```
+
+`build_config.h` detects the file via `__has_include` and reads the macros
+from there; no cflag plumbing is required. The two features are
+independent — set either, both, or neither.
+
+| Macro | Link | System header | What it does |
+| --- | --- | --- | --- |
+| `PERFETTO_SDK_ENABLE_ZLIB` | `-lz` | `zlib.h` | Honors `TraceConfig.compression_type = COMPRESSION_TYPE_DEFLATE` on the in-process backend so `.pftrace` files written via `TracingSession::Setup(cfg, fd)` are zlib-compressed. Without the macro the field is silently ignored. |
+| `PERFETTO_SDK_ENABLE_RE2` | `-lre2` | `re2/re2.h` | Replaces the default `std::regex` backend used by `base::Regex` (e.g. for `TraceConfig` data-source/producer name filtering) with [RE2](https://github.com/google/re2), which is significantly faster on large input. |
+
+When opting in, the matching system header must also be reachable from the
+include path; on Debian/Ubuntu that's `zlib1g-dev` / `libre2-dev`, on
+Fedora `zlib-devel` / `re2-devel`.
 
 ## Custom data sources vs Track events
 
@@ -310,7 +345,7 @@ data as it might disclose information about other processes and allow
 side-channel attacks.
 
 - On Android 9 (Pie) and beyond, traced is shipped as part of the platform.
-- On older versions of Android, traced can be built from sources using the the
+- On older versions of Android, traced can be built from sources using the
 [standalone NDK-based workflow](/docs/contributing/build-instructions.md) and
 sideloaded via adb shell.
 <!-- * On Linux and MacOS and Windows `traced` must be built and run separately. See

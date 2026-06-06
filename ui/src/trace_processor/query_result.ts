@@ -50,10 +50,10 @@
 // Ensure protobuf is initialized.
 import '../base/static_initializers';
 import protobuf from 'protobufjs/minimal';
-import {defer, Deferred} from '../base/deferred';
-import {assertExists, assertFalse, assertTrue} from '../base/logging';
+import {defer, type Deferred} from '../base/deferred';
+import {assertExists, assertFalse, assertTrue} from '../base/assert';
 import {utf8Decode} from '../base/string_utils';
-import {Duration, duration, Time, time} from '../base/time';
+import {Duration, type duration, Time, type time} from '../base/time';
 
 export type SqlValue = string | number | bigint | null | Uint8Array;
 
@@ -206,18 +206,20 @@ export function decodeInt64Varint(buf: Uint8Array, pos: number): bigint {
 // plugin etc.
 export interface QueryErrorInfo {
   query: string;
+  tag?: string; // The EngineProxy tag.
 }
 
 export class QueryError extends Error {
-  readonly query: string;
+  readonly queryErrorInfo: QueryErrorInfo;
 
   constructor(message: string, info: QueryErrorInfo) {
     super(message);
-    this.query = info.query;
+    this.queryErrorInfo = info;
   }
 
   toString() {
-    return `${super.toString()}\nQuery:\n${this.query}`;
+    const info = this.queryErrorInfo;
+    return `${super.toString()}\nEngineTag: ${info.tag}\nQuery:\n${info.query}`;
   }
 }
 
@@ -385,10 +387,16 @@ export interface QueryResult {
 
   // Returns the last SQL statement.
   lastStatementSql(): string;
+
+  // Returns the time spend processing the query so far in milliseconds. This is
+  // timed by trace processor to avoid any time spend in the queue. It's updated
+  // every time we get a new batch to convey the time taken do far, so it should
+  // be monotonically increasing and stable when isComplete() is true.
+  elapsedTimeMs(): number;
 }
 
 // Interface exposed to engine.ts to pump in the data as new row batches arrive.
-export interface WritableQueryResult extends QueryResult {
+export interface WritableQueryResult {
   // |resBytes| is a proto-encoded trace_processor.QueryResult message.
   //  The overall flow looks as follows:
   // - The user calls engine.query('select ...') and gets a QueryResult back.
@@ -401,6 +409,10 @@ export interface WritableQueryResult extends QueryResult {
   //   queryResult.waitAllRows()), this call will awake them (if this is the
   //   last batch).
   appendResultBatch(resBytes: Uint8Array): void;
+
+  // If true all rows have been fetched. If false, more appendResultBatch()
+  // calls are expected.
+  isComplete(): boolean;
 }
 
 // The actual implementation, which bridges together the reader side and the
@@ -416,6 +428,7 @@ class QueryResultImpl implements QueryResult, WritableQueryResult {
   private _statementCount = 0;
   private _statementWithOutputCount = 0;
   private _lastStatementSql = '';
+  private _elapsedTimeMs = 0;
 
   constructor(errorInfo: QueryErrorInfo) {
     this._errorInfo = errorInfo;
@@ -460,6 +473,9 @@ class QueryResultImpl implements QueryResult, WritableQueryResult {
   }
   lastStatementSql(): string {
     return this._lastStatementSql;
+  }
+  elapsedTimeMs(): number {
+    return this._elapsedTimeMs;
   }
 
   iter<T extends Row>(spec: T): RowIterator<T> {
@@ -581,6 +597,10 @@ class QueryResultImpl implements QueryResult, WritableQueryResult {
 
         case 6:
           this._lastStatementSql = reader.string();
+          break;
+
+        case 7:
+          this._elapsedTimeMs = reader.double();
           break;
 
         default:
@@ -1041,6 +1061,9 @@ class WaitableQueryResultImpl
   }
   lastStatementSql() {
     return this.impl.lastStatementSql();
+  }
+  elapsedTimeMs() {
+    return this.impl.elapsedTimeMs();
   }
 
   // WritableQueryResult implementation.

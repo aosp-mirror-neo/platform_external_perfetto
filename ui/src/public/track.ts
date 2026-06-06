@@ -12,17 +12,27 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import m from 'mithril';
-import {duration, time} from '../base/time';
-import {Size2D, VerticalBounds} from '../base/geom';
-import {TimeScale} from '../base/time_scale';
-import {HighPrecisionTimeSpan} from '../base/high_precision_time_span';
-import {ColorScheme} from '../base/color_scheme';
-import {TrackEventDetailsPanel} from './details_panel';
-import {TrackEventDetails, TrackEventSelection} from './selection';
-import {SourceDataset} from '../trace_processor/dataset';
-import {TrackNode} from './workspace';
-import {Theme} from './theme';
+import type m from 'mithril';
+import type {duration, time} from '../base/time';
+import type {Size2D, VerticalBounds} from '../base/geom';
+import type {TimeScale} from '../base/time_scale';
+import type {HighPrecisionTimeSpan} from '../base/high_precision_time_span';
+import type {TrackEventDetailsPanel} from './details_panel';
+import type {TrackEventDetails, TrackEventSelection} from './selection';
+import type {SourceDataset} from '../trace_processor/dataset';
+import type {TrackNode} from './workspace';
+import type {CanvasColors} from './canvas_colors';
+import type {Renderer} from '../base/renderer';
+
+/**
+ * Represents a snap point for the snap-to-boundaries feature.
+ * When dragging selection boundaries, the cursor can snap to these points
+ * to enable precise measurement of time intervals.
+ */
+export interface SnapPoint {
+  /** The timestamp to snap to */
+  time: time;
+}
 
 export interface TrackFilterCriteria {
   readonly name: string;
@@ -71,6 +81,10 @@ export interface TrackManager {
 export interface TrackContext {
   // This track's URI, used for making selections et al.
   readonly trackUri: string;
+
+  // The TrackNode associated with this track, providing access to the track
+  // hierarchy and children.
+  readonly trackNode: TrackNode;
 }
 
 /**
@@ -109,7 +123,16 @@ export interface TrackRenderContext extends TrackContext {
    */
   readonly timescale: TimeScale;
 
-  readonly theme: Theme;
+  /**
+   * Semantic colors which can vary depending on the current theme.
+   */
+  readonly colors: CanvasColors;
+
+  /**
+   * A high-performance renderer for drawing rectangles and billboards.
+   * Uses WebGL when available, with Canvas 2D fallback.
+   */
+  readonly renderer: Renderer;
 }
 
 // A definition of a track, including a renderer implementation and metadata.
@@ -124,16 +147,9 @@ export interface Track {
   // string or a render function that returns Mithril vnodes.
   readonly description?: string | (() => m.Children);
 
-  // Optional: Human readable subtitle. Sometimes displayed if there is room.
-  readonly subtitle?: string;
-
   // Optional: A list of tags which provide additional metadata about the track.
   // Used mainly for legacy purposes that predate dataset.
   readonly tags?: TrackTags;
-
-  // Optional: A list of strings which are displayed as "chips" in the track
-  // shell.
-  readonly chips?: ReadonlyArray<string>;
 
   // Filled in by the core.
   readonly pluginId?: string;
@@ -159,6 +175,44 @@ export interface TrackMouseEvent {
   readonly timescale: TimeScale;
 }
 
+/**
+ * A descriptor for a track setting, which describes the setting's metadata and
+ * how to render a control for it. This is separate from the track setting
+ * itself because multiple tracks (which will need different TrackSetting
+ * instances) can share the same descriptor, which would make them editable in
+ * bulk.
+ *
+ * A lot of the fields in this interface are currently unused, but they will be
+ * used in the future when track serialization is implemented.
+ */
+export interface TrackSettingDescriptor<T = unknown> {
+  // A human readable name for this setting. This is displayed in the settings
+  // menu unless overridden.
+  readonly name: string;
+
+  // A human readable description for this setting. Currently unused, but good
+  // practice to require this in order to document what a setting does and is
+  // used for.
+  readonly description: string;
+
+  // An optional function used to render a control for this setting. This
+  // describes what the control looks like in the settings menu on the track and
+  // also the bulk settings menu when multiple tracks are selected. If omitted,
+  // a control will be automatically generated based on the schema and name.
+  render(setter: (value: T) => void, values: ReadonlyArray<T>): m.Children;
+}
+
+/**
+ * A setting that can be changed by the user that affects how the track is
+ * rendered or behaves. References a TrackSettingDescriptor which describes the
+ * setting's metadata and how to render a control for it.
+ */
+export interface TrackSetting<T = unknown> {
+  readonly descriptor: TrackSettingDescriptor<T>;
+  readonly value: T;
+  update(value: T): void;
+}
+
 export interface TrackRenderer {
   /**
    * Describes which root table the events on this track come from. This is
@@ -169,43 +223,28 @@ export interface TrackRenderer {
   readonly rootTableName?: string;
 
   /**
-   * Optional lifecycle hook called on the first render cycle. Should be used to
-   * create any required resources.
+   * An optional list of settings that can be modified externally to affect how
+   * the track is rendered or behaves.
    *
-   * These lifecycle hooks are asynchronous, but they are run synchronously,
-   * meaning that perfetto will wait for each one to complete before calling the
-   * next one, so the user doesn't have to serialize these calls manually.
+   * These settings are user-editable and are shown in the track settings menu.
+   * They can also be modified in bulk if multiple tracks share the same setting
+   * descriptor.
    *
-   * Exactly when this hook is called is left purposely undefined. The only
-   * guarantee is that it will be called exactly once before the first call to
-   * onUpdate().
-   *
-   * Note: On the first render cycle, both onCreate and onUpdate are called one
-   * after another.
+   * Note: The core does not yet provide a mechanism to persist these settings
+   * to permalinks.
    */
-  onCreate?(ctx: TrackContext): Promise<void>;
-
-  /**
-   * Optional lifecycle hook called on every render cycle.
-   *
-   * The track should inspect things like the visible window, track size, and
-   * resolution to work out whether any data needs to be reloaded based on these
-   * properties and perform a reload.
-   */
-  onUpdate?(ctx: TrackRenderContext): Promise<void>;
-
-  /**
-   * Optional lifecycle hook called when the track is no longer visible. Should
-   * be used to clear up any resources.
-   */
-  onDestroy?(): Promise<void>;
+  readonly settings?: ReadonlyArray<TrackSetting<unknown>>;
 
   /**
    * Required method used to render the track's content to the canvas, called
    * synchronously on every render cycle.
+   *
+   * Tracks can use ctx (Canvas 2D) for text and shapes, and canvasRenderer
+   * (WebGL) for high-performance rectangle rendering. Both are available
+   * in the same render call, and the WebGL content will appear behind
+   * Canvas 2D content.
    */
   render(ctx: TrackRenderContext): void;
-  onFullRedraw?(): void;
 
   /**
    * Return the vertical bounds (top & bottom) of a slice were it to be rendered
@@ -238,6 +277,25 @@ export interface TrackRenderer {
   // Optional: Returns tooltip content if available. If the return value is
   // falsy, no tooltip is rendered.
   renderTooltip?(): m.Children;
+
+  /**
+   * Optional: Find the nearest snap point to the given time.
+   * Returns undefined if no snap point is within threshold.
+   *
+   * This method is used by the snap-to-boundaries feature to enable precise
+   * measurement of time intervals. When dragging selection boundaries, the
+   * cursor can snap to these points.
+   *
+   * @param targetTime - Target time to snap from
+   * @param thresholdPx - Maximum pixel distance to snap
+   * @param timescale - For converting between time and pixels
+   * @returns The nearest snap point, or undefined if none within threshold
+   */
+  getSnapPoint?(
+    targetTime: time,
+    thresholdPx: number,
+    timescale: TimeScale,
+  ): SnapPoint | undefined;
 }
 
 // An set of key/value pairs describing a given track. These are used for
@@ -257,11 +315,10 @@ export type TrackTags = Partial<WellKnownTrackTags> & {
 };
 
 interface WellKnownTrackTags {
-  // The track "kind", used by various subsystems e.g. aggregation controllers.
-  // This is where "XXX_TRACK_KIND" values should be placed.
-  // TODO(stevegolton): This will be deprecated once we handle group selections
-  // in a more generic way - i.e. EventSet.
-  kind: string;
+  // The track "kinds", are by various subsystems e.g. aggregation controllers
+  // in order to select tracks to operate on. A good analogy is how CSS
+  // selectors can match elements using their class list.
+  kinds: ReadonlyArray<string>;
 
   // Optional: list of track IDs represented by this trace.
   // This list is used for participation in track indexing by track ID.
@@ -278,46 +335,8 @@ interface WellKnownTrackTags {
   // Optional: The UPID associated with this track.
   upid: number;
 
-  // Used for sorting and grouping
-  scope: string;
-
-  // Group name, used as a hint to ask track decider to put this in a group
-  groupName: string;
-
   // Track type, used for filtering
   type: string;
-}
-
-export interface Slice {
-  // These properties are updated only once per query result when the Slice
-  // object is created and don't change afterwards.
-  readonly id: number;
-  readonly startNs: time;
-  readonly endNs: time;
-  readonly durNs: duration;
-  readonly ts: time;
-  readonly count: number;
-  readonly dur: duration;
-  readonly depth: number;
-  readonly flags: number;
-
-  // Each slice can represent some extra numerical information by rendering a
-  // portion of the slice with a lighter tint.
-  // |fillRatio\ describes the ratio of the normal area to the tinted area
-  // width of the slice, normalized between 0.0 -> 1.0.
-  // 0.0 means the whole slice is tinted.
-  // 1.0 means none of the slice is tinted.
-  // E.g. If |fillRatio| = 0.65 the slice will be rendered like this:
-  // [############|*******]
-  // ^------------^-------^
-  //     Normal     Light
-  readonly fillRatio: number;
-
-  // These can be changed by the Impl.
-  title?: string;
-  subTitle: string;
-  colorScheme: ColorScheme;
-  isHighlighted: boolean;
 }
 
 /**
@@ -334,5 +353,6 @@ export interface Overlay {
     timescale: TimeScale,
     size: Size2D,
     tracks: ReadonlyArray<TrackBounds>,
+    theme: CanvasColors,
   ): void;
 }

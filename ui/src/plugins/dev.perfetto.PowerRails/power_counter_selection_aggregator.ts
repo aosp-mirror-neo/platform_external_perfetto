@@ -13,11 +13,14 @@
 // limitations under the License.
 
 import {Duration} from '../../base/time';
-import {ColumnDef, Sorting} from '../../components/aggregation';
-import {Aggregation, Aggregator} from '../../components/aggregation_adapter';
-import {AreaSelection} from '../../public/selection';
+import type {ColumnDef} from '../../components/aggregation';
+import type {
+  Aggregation,
+  Aggregator,
+} from '../../components/aggregation_adapter';
+import type {AreaSelection} from '../../public/selection';
 import {COUNTER_TRACK_KIND} from '../../public/track_kinds';
-import {Engine} from '../../trace_processor/engine';
+import type {Engine} from '../../trace_processor/engine';
 import {LONG, NUM} from '../../trace_processor/query_result';
 
 export class PowerCounterSelectionAggregator implements Aggregator {
@@ -36,7 +39,7 @@ export class PowerCounterSelectionAggregator implements Aggregator {
     const trackIds: (string | number)[] = [];
     for (const trackInfo of area.tracks) {
       if (
-        trackInfo?.tags?.kind === COUNTER_TRACK_KIND &&
+        trackInfo?.tags?.kinds?.includes(COUNTER_TRACK_KIND) &&
         trackInfo?.tags?.type === 'power_rails'
       ) {
         trackInfo.tags?.trackIds && trackIds.push(...trackInfo.tags.trackIds);
@@ -83,28 +86,30 @@ export class PowerCounterSelectionAggregator implements Aggregator {
       {
         title: 'Rail Name',
         columnId: 'name',
+        sort: 'DESC',
       },
       {
         title: 'Delta energy (mJ)',
         columnId: 'delta_value',
+        sum: true,
+        formatHint: 'NUMERIC',
       },
       {
         title: 'Avg Power (mW)',
         columnId: 'rate',
+        sum: true,
+        formatHint: 'NUMERIC',
       },
       {
         title: 'Sample Count',
         columnId: 'count',
         sum: true,
+        formatHint: 'NUMERIC',
       },
     ];
   }
 
   getTabName() {
     return 'Power Counters';
-  }
-
-  getDefaultSorting(): Sorting {
-    return {column: 'name', direction: 'DESC'};
   }
 }

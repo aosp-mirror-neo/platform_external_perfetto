@@ -12,9 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import './styles.scss';
 import m from 'mithril';
-import {App} from '../../public/app';
-import {PerfettoPlugin} from '../../public/plugin';
+import type {App} from '../../public/app';
+import type {PerfettoPlugin} from '../../public/plugin';
 import {WidgetsPage} from './widgets_page';
 
 export default class implements PerfettoPlugin {
@@ -23,10 +24,10 @@ export default class implements PerfettoPlugin {
   static onActivate(app: App): void {
     app.pages.registerPage({
       route: '/widgets',
-      render: () => m(WidgetsPage, {app}),
+      render: (subpage) => m(WidgetsPage, {app, subpage}),
     });
     app.sidebar.addMenuItem({
-      section: 'navigation',
+      section: 'settings',
       text: 'Widgets',
       href: '#!/widgets',
       icon: 'widgets',

@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import {assertTrue} from '../../../../base/logging';
-import {Result, okResult, errResult} from '../../../../base/result';
-import {AsyncWebsocket} from '../../websocket/async_websocket';
+import {assertTrue} from '../../../../base/assert';
+import {type Result, okResult, errResult} from '../../../../base/result';
+import type {AsyncWebsocket} from '../../websocket/async_websocket';
 import {prefixWithHexLen} from '../../websocket/websocket_utils';
 
 /**

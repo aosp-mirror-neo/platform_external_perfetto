@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import './multiselect.scss';
 import m from 'mithril';
 import {Icons} from '../base/semantic_icons';
 import {Button} from './button';
@@ -19,15 +20,20 @@ import {Checkbox} from './checkbox';
 import {EmptyState} from './empty_state';
 import {Popup, PopupPosition} from './popup';
 import {TextInput} from './text_input';
-import {Intent} from './common';
+import type {Intent} from './common';
 
 export interface MultiSelectOption {
   // The ID is used to indentify this option, and is used in callbacks.
   id: string;
-  // This is the name displayed and used for searching.
+  // This is the name used for searching, and displayed if `label` is not
+  // provided.
   name: string;
   // Whether the option is selected or not.
   checked: boolean;
+  // If provided, this is used as checkbox the label.
+  label?: m.Children;
+  // Optional details that are shown on hover.
+  details?: string;
 }
 
 export interface MultiSelectDiff {
@@ -49,7 +55,7 @@ export type PopupMultiSelectAttrs = MultiSelectAttrs & {
   compact?: boolean;
   icon?: string;
   label: string;
-  popupPosition?: PopupPosition;
+  position?: PopupPosition;
 };
 
 // A component which shows a list of items with checkboxes, allowing the user to
@@ -64,6 +70,7 @@ export class MultiSelect implements m.ClassComponent<MultiSelectAttrs> {
 
   view({attrs}: m.CVnode<MultiSelectAttrs>) {
     const {options, fixedSize = true} = attrs;
+    this.validateOptions(options);
 
     const filteredItems = options.filter(({name}) => {
       return name.toLowerCase().includes(this.searchText.toLowerCase());
@@ -76,6 +83,16 @@ export class MultiSelect implements m.ClassComponent<MultiSelectAttrs> {
       this.renderSearchBox(),
       this.renderListOfItems(attrs, filteredItems),
     );
+  }
+
+  private validateOptions(options: MultiSelectOption[]) {
+    const ids = new Set<string>();
+    for (const option of options) {
+      if (ids.has(option.id)) {
+        throw new Error(`Duplicate option ID: ${option.id}`);
+      }
+      ids.add(option.id);
+    }
   }
 
   private renderListOfItems(
@@ -203,15 +220,16 @@ export class MultiSelect implements m.ClassComponent<MultiSelectAttrs> {
     const {onChange = () => {}} = attrs;
 
     return options.map((item) => {
-      const {checked, name, id} = item;
+      const {checked, name, label, details, id} = item;
       return m(Checkbox, {
-        label: name,
+        label: label != undefined ? label : name,
         key: id, // Prevents transitions jumping between items when searching
         checked,
         className: 'pf-multiselect-item',
         onchange: () => {
           onChange([{id, checked: !checked}]);
         },
+        title: details,
       });
     });
   }
@@ -223,7 +241,7 @@ export class PopupMultiSelect
   implements m.ClassComponent<PopupMultiSelectAttrs>
 {
   view({attrs}: m.CVnode<PopupMultiSelectAttrs>) {
-    const {icon, popupPosition = PopupPosition.Auto, intent, compact} = attrs;
+    const {icon, position = PopupPosition.Auto, intent, compact} = attrs;
 
     return m(
       Popup,
@@ -234,7 +252,7 @@ export class PopupMultiSelect
           intent,
           compact,
         }),
-        position: popupPosition,
+        position,
       },
       m(MultiSelect, attrs as MultiSelectAttrs),
     );

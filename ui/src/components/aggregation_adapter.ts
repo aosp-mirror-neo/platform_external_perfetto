@@ -12,29 +12,39 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import './aggregation_adapter.scss';
 import m from 'mithril';
 import {AsyncLimiter} from '../base/async_limiter';
-import {time, Time} from '../base/time';
+import {type time, Time} from '../base/time';
 import {exists} from '../base/utils';
 import {
-  AreaSelection,
+  type AreaSelection,
   areaSelectionsEqual,
-  AreaSelectionTab,
+  type AreaSelectionTab,
 } from '../public/selection';
-import {Trace} from '../public/trace';
-import {Track} from '../public/track';
-import {Dataset, DatasetSchema, UnionDataset} from '../trace_processor/dataset';
-import {Engine} from '../trace_processor/engine';
+import type {Trace} from '../public/trace';
+import type {Track} from '../public/track';
+import {
+  UnionDataset,
+  type Dataset,
+  type DatasetSchema,
+} from '../trace_processor/dataset';
+import type {Engine} from '../trace_processor/engine';
 import {EmptyState} from '../widgets/empty_state';
 import {Spinner} from '../widgets/spinner';
+import {shortUuid} from '../base/uuid';
 import {AggregationPanel} from './aggregation_panel';
-import {DataGridDataSource} from './widgets/data_grid/common';
-import {SQLDataSource} from './widgets/data_grid/sql_data_source';
-import {BarChartData, ColumnDef, Sorting} from './aggregation';
+import type {Column, Filter, Pivot} from './widgets/datagrid/model';
+import {SQLDataSource} from './widgets/datagrid/sql_data_source';
+import {createSimpleSchema} from './widgets/datagrid/sql_schema';
+import type {BarChartData, ColumnDef} from './aggregation';
 import {
   createPerfettoTable,
-  DisposableSqlEntity,
+  type DisposableSqlEntity,
 } from '../trace_processor/sql_utils';
+import type {DataGridApi} from './widgets/datagrid/datagrid';
+import {DataGridExportButton} from './widgets/datagrid/export_button';
+import {SerialTaskQueue} from '../base/query_slot';
 
 export interface AggregationData {
   readonly tableName: string;
@@ -53,90 +63,64 @@ export interface Aggregation {
   prepareData(engine: Engine): Promise<AggregationData>;
 }
 
-export interface Aggregator {
-  readonly id: string;
-
-  /**
-   * This function is called every time the area selection changes. The purpose
-   * of this function is to test whether this aggregator applies to the given
-   * area selection. If it does, it returns an aggregation object which gives
-   * further instructions on how to prepare the aggregation data.
-   *
-   * Aggregators are arranged this way because often the computation required to
-   * work out whether this aggregation applies is the same as the computation
-   * required to actually do the aggregation, so doing it like this means the
-   * prepareData() function returned can capture intermediate state avoiding
-   * having to do it again or awkwardly cache it somewhere in the aggregators
-   * local state.
-   */
-  probe(area: AreaSelection): Aggregation | undefined;
-  getTabName(): string;
-  getDefaultSorting(): Sorting;
-  getColumnDefinitions(): ColumnDef[];
-
-  /**
-   * Optionally override which component is used to render the data in the
-   * details panel. This can be used to define customize how the data is
-   * rendered.
-   */
-  readonly PanelComponent?: PanelComponent;
-}
-
-export interface AggregationPanelAttrs {
-  readonly dataSource: DataGridDataSource;
-  readonly sorting: Sorting;
+export type AggregatePivotModel = Pivot & {
   readonly columns: ReadonlyArray<ColumnDef>;
-  readonly barChartData?: ReadonlyArray<BarChartData>;
-}
+};
 
-// Define a type for the expected props of the panel components so that a
-// generic AggregationPanel can be specificed as an argument to
-// createBaseAggregationToTabAdaptor()
-export type PanelComponent = m.ComponentTypes<AggregationPanelAttrs>;
+/**
+ * State that can be controlled externally for a DataGrid.
+ * All properties are optional - only those provided will be used in controlled
+ * mode, others will use uncontrolled (internal) state.
+ */
+export interface DataGridState {
+  readonly columns?: readonly Column[];
+  readonly filters?: readonly Filter[];
+  readonly pivot?: Pivot;
+  readonly onColumnsChanged?: (columns: readonly Column[]) => void;
+  readonly onFiltersChanged?: (filters: readonly Filter[]) => void;
+  readonly onPivotChanged?: (pivot: Pivot | undefined) => void;
+}
 
 export interface Aggregator {
   readonly id: string;
 
-  /**
-   * If set, this component will be used instead of the default AggregationPanel
-   * for displaying the aggregation. Use this to customize the look and feel of
-   * the rendered table.
-   */
-  readonly Panel?: PanelComponent;
-
-  /**
-   * This function is called every time the area selection changes. The purpose
-   * of this function is to test whether this aggregator applies to the given
-   * area selection. If it does, it returns an aggregation object which gives
-   * further instructions on how to prepare the aggregation data.
-   *
-   * Aggregators are arranged this way because often the computation required to
-   * work out whether this aggregation applies is the same as the computation
-   * required to actually do the aggregation, so doing it like this means the
-   * prepareData() function returned can capture intermediate state avoiding
-   * having to do it again or awkwardly cache it somewhere in the aggregators
-   * local state.
-   */
+  // This function is called every time the area selection changes. The purpose
+  // of this function is to test whether this aggregator applies to the given
+  // area selection. If it does, it returns an aggregation object which gives
+  // further instructions on how to prepare the aggregation data.
+  //
+  // Aggregators are arranged this way because often the computation required to
+  // work out whether this aggregation applies is the same as the computation
+  // required to actually do the aggregation, so doing it like this means the
+  // prepareData() function returned can capture intermediate state avoiding
+  // having to do it again or awkwardly cache it somewhere in the aggregators
+  // local state.
   probe(area: AreaSelection): Aggregation | undefined;
+
+  // Returns the name of this aggregation tag. Called every render cycle.
   getTabName(): string;
-  getDefaultSorting(): Sorting;
-  getColumnDefinitions(): ColumnDef[];
+
+  // Return the column definitions for this aggregation panel. Called every
+  // render cycle.
+  getColumnDefinitions(): ColumnDef[] | AggregatePivotModel;
+
+  // Optional controls to render in the top bar of the aggregation panel.
+  renderTopbarControls?(): m.Children;
 }
 
 export function selectTracksAndGetDataset<T extends DatasetSchema>(
   tracks: ReadonlyArray<Track>,
   spec: T,
   kind?: string,
-): Dataset<T> | undefined {
+) {
   const datasets = tracks
-    .filter((t) => kind === undefined || t.tags?.kind === kind)
+    .filter((t) => kind === undefined || t.tags?.kinds?.includes(kind))
     .map((t) => t.renderer.getDataset?.())
     .filter(exists)
     .filter((d) => d.implements(spec));
 
   if (datasets.length > 0) {
-    // TODO(stevegolton): Avoid typecast in UnionDataset.
-    return (new UnionDataset(datasets) as unknown as Dataset<T>).optimize();
+    return UnionDataset.create(datasets);
   } else {
     return undefined;
   }
@@ -214,6 +198,12 @@ export async function createIITable<
   });
 }
 
+interface DataGridModel {
+  readonly columns?: readonly Column[];
+  readonly pivot?: Pivot;
+  readonly filters: readonly Filter[];
+}
+
 /**
  * Creates an adapter that adapts an old style aggregation to a new area
  * selection sub-tab.
@@ -224,10 +214,41 @@ export function createAggregationTab(
   priority: number = 0,
 ): AreaSelectionTab {
   const limiter = new AsyncLimiter();
+  const queue = new SerialTaskQueue();
   let currentSelection: AreaSelection | undefined;
   let aggregation: Aggregation | undefined;
-  let barChartData: ReadonlyArray<BarChartData> | undefined;
-  let dataSource: DataGridDataSource | undefined;
+  let data: AggregationData | undefined;
+  let dataSource: SQLDataSource | undefined;
+  let dataGridApi: DataGridApi | undefined;
+
+  function createInitialState(): DataGridModel {
+    const initialModel = aggregator.getColumnDefinitions();
+    if ('groupBy' in initialModel) {
+      return {
+        pivot: {
+          groupBy: initialModel.groupBy,
+          aggregates: initialModel.aggregates,
+        },
+        filters: [],
+      };
+    } else {
+      // Generate initial columns for flat mode
+      const columns: readonly Column[] = initialModel.map((c) => ({
+        id: shortUuid(),
+        field: c.columnId,
+        aggregate: c.sum ? 'SUM' : undefined,
+        sort: c.sort,
+      }));
+      return {
+        columns,
+        filters: [],
+      };
+    }
+  }
+
+  // DataGrid state managed by the adapter
+  const initialDataModel: DataGridModel = createInitialState();
+  let dataModel: DataGridModel = initialDataModel;
 
   return {
     id: aggregator.id,
@@ -238,15 +259,26 @@ export function createAggregationTab(
         currentSelection === undefined ||
         !areaSelectionsEqual(selection, currentSelection)
       ) {
+        // Every time the selection changes, probe the aggregator to see if it
+        // supports this selection.
         currentSelection = selection;
         aggregation = aggregator.probe(selection);
 
         // Kick off a new load of the data
         limiter.schedule(async () => {
+          // Clear previous data to prevent queries against a stale or partially
+          // updated table/view while `prepareData` is running.
+          dataSource?.dispose();
+          dataSource = undefined;
+          data = undefined;
           if (aggregation) {
-            const data = await aggregation?.prepareData(trace.engine);
-            dataSource = new SQLDataSource(trace.engine, data.tableName);
-            barChartData = data.barChartData;
+            data = await aggregation?.prepareData(trace.engine);
+            dataSource = new SQLDataSource({
+              queue,
+              engine: trace.engine,
+              sqlSchema: createSimpleSchema(data.tableName),
+              rootSchemaName: 'query',
+            });
           }
         });
       }
@@ -271,17 +303,41 @@ export function createAggregationTab(
         };
       }
 
-      const PanelComponent = aggregator.Panel ?? AggregationPanel;
+      const dataGridState: DataGridState = {
+        columns: dataModel.columns,
+        pivot: dataModel.pivot,
+        filters: dataModel.filters,
+        onColumnsChanged: (c) => {
+          dataModel = {...dataModel, columns: c};
+        },
+        onPivotChanged: (p) => {
+          dataModel = {...dataModel, pivot: p};
+        },
+        onFiltersChanged: (f) => {
+          dataModel = {...dataModel, filters: f};
+        },
+      };
 
       return {
         isLoading: false,
-        content: m(PanelComponent, {
+        content: m(AggregationPanel, {
+          controls: aggregator.renderTopbarControls?.(),
           key: aggregator.id,
           dataSource,
           columns: aggregator.getColumnDefinitions(),
-          sorting: aggregator.getDefaultSorting(),
-          barChartData,
+          barChartData: data?.barChartData,
+          onReady: (api: DataGridApi) => {
+            dataGridApi = api;
+          },
+          dataGridState,
+          onClearGridState: () => {
+            // Just wipe out the local data model to reset to initial state
+            dataModel = initialDataModel;
+          },
         }),
+        buttons:
+          dataGridApi &&
+          m(DataGridExportButton, {onExportData: dataGridApi.exportData}),
       };
     },
   };

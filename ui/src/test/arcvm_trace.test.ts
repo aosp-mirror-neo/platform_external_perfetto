@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import {test, Page} from '@playwright/test';
+import {test, type Page} from '@playwright/test';
 import {PerfettoTestHelper} from './perfetto_ui_test_helper';
 
 test.describe.configure({mode: 'serial'});
@@ -28,14 +28,15 @@ test.beforeAll(async ({browser}, _testInfo) => {
 
 test('sched_tracks', async () => {
   // Tests CPU number and machine labels of sched tracks.
-  await pth.waitForIdleAndScreenshot('sched_tracks.png');
+  await pth.waitForIdleAndScreenshot('sched_tracks.png', {
+    locator: page.locator('.pf-timeline-page'),
+  });
 });
 
 test('ftrace_events', async () => {
   // Tests CPU number and machine labels of ftrace tracks.
-  await page
-    .locator('.pf-middle-ellipsis-left')
-    .getByText('Ftrace Events')
-    .click();
-  await pth.waitForIdleAndScreenshot('ftrace_events.png');
+  await page.locator('.pf-track__title').getByText('Ftrace Events').click();
+  await pth.waitForIdleAndScreenshot('ftrace_events.png', {
+    locator: page.locator('.pf-timeline-page'),
+  });
 });

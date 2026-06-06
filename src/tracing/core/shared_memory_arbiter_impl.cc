@@ -38,6 +38,10 @@ static_assert(sizeof(BufferID) == sizeof(uint16_t),
               "The MaybeUnboundBufferID logic requires BufferID not to grow "
               "above uint16_t.");
 
+constexpr size_t kMaxCommitDataRequestChunkSize =
+    128 * 1024 - 512;  // This is ipc::kIPCBufferSize - 512, see
+                       // |kMaxTracePacketSliceSize| in tracing_service_impl.h
+
 MaybeUnboundBufferID MakeTargetBufferIdForReservation(uint16_t reservation_id) {
   // Reservation IDs are stored in the upper bits.
   PERFETTO_CHECK(reservation_id > 0);
@@ -100,7 +104,7 @@ Chunk SharedMemoryArbiterImpl::GetNewChunk(
   static const unsigned kMaxStallIntervalUs = 100000;
   static const int kLogAfterNStalls = 3;
   static const int kFlushCommitsAfterEveryNStalls = 2;
-  static const int kAssertAtNStalls = 200;
+  static const int kAssertAtNStalls = 300;
 
   bool should_stall = false;
   bool should_abort = false;
@@ -123,7 +127,7 @@ Chunk SharedMemoryArbiterImpl::GetNewChunk(
     // could be rewritten leveraging only the Try* atomic operations in
     // SharedMemoryABI. But let's not be too adventurous for the moment.
     {
-      std::unique_lock<std::mutex> scoped_lock(lock_);
+      std::unique_lock<base::MaybeRtMutex> scoped_lock(lock_);
 
       // If ever unbound, we do not support stalling. In theory, we could
       // support stalling for TraceWriters created after the arbiter and startup
@@ -280,7 +284,7 @@ void SharedMemoryArbiterImpl::UpdateCommitDataRequest(
   uint32_t flush_delay_ms = 0;
   base::WeakPtr<SharedMemoryArbiterImpl> weak_this;
   {
-    std::unique_lock<std::mutex> scoped_lock(lock_);
+    std::unique_lock<base::MaybeRtMutex> scoped_lock(lock_);
 
     if (!commit_data_req_) {
       commit_data_req_.reset(new CommitDataRequest());
@@ -385,9 +389,16 @@ void SharedMemoryArbiterImpl::UpdateCommitDataRequest(
     // trace.
     if (fully_bound_ &&
         (last_patch_req || bytes_pending_commit_ >= shmem_abi_.size() / 2)) {
-      weak_this = weak_ptr_factory_.GetWeakPtr();
-      task_runner_to_post_delayed_callback_on = task_runner_;
-      flush_delay_ms = 0;
+      // Only post an immediate flush task if we haven't already posted one.
+      // This prevents spamming the task runner with immediate flushes when
+      // the buffer remains over 50% full while chunks continue to be
+      // committed. See b/330580374.
+      if (!immediate_flush_scheduled_) {
+        weak_this = weak_ptr_factory_.GetWeakPtr();
+        task_runner_to_post_delayed_callback_on = task_runner_;
+        flush_delay_ms = 0;
+        immediate_flush_scheduled_ = true;
+      }
     }
 
     // When using shmem emulation we commit the completed chunks immediately
@@ -401,15 +412,25 @@ void SharedMemoryArbiterImpl::UpdateCommitDataRequest(
         // Allow next call to UpdateCommitDataRequest to start
         // another batching period.
         delayed_flush_scheduled_ = false;
+        // We're flushing synchronously, so any scheduled immediate flush is
+        // no longer needed.
+        immediate_flush_scheduled_ = false;
         // We can't flush while holding the lock
         scoped_lock.unlock();
         FlushPendingCommitDataRequests();
       } else {
         // Since we aren't on the |task_runner_| thread post a task instead,
         // in order to prevent non-overlaping commit data request flushes.
-        weak_this = weak_ptr_factory_.GetWeakPtr();
-        task_runner_to_post_delayed_callback_on = task_runner_;
-        flush_delay_ms = 0;
+        // Only post an immediate flush task if we haven't already posted one.
+        // This prevents spamming the task runner with immediate flushes when
+        // the buffer remains over 50% full while chunks continue to be
+        // committed. See b/330580374.
+        if (!immediate_flush_scheduled_) {
+          weak_this = weak_ptr_factory_.GetWeakPtr();
+          task_runner_to_post_delayed_callback_on = task_runner_;
+          flush_delay_ms = 0;
+          immediate_flush_scheduled_ = true;
+        }
       }
     }
   }  // scoped_lock(lock_)
@@ -423,10 +444,12 @@ void SharedMemoryArbiterImpl::UpdateCommitDataRequest(
           if (!weak_this)
             return;
           {
-            std::lock_guard<std::mutex> scoped_lock(weak_this->lock_);
-            // Clear |delayed_flush_scheduled_|, allowing the next call to
+            std::lock_guard<base::MaybeRtMutex> scoped_lock(weak_this->lock_);
+            // Clear |delayed_flush_scheduled_| and
+            // |immediate_flush_scheduled_|, allowing the next call to
             // UpdateCommitDataRequest to start another batching period.
             weak_this->delayed_flush_scheduled_ = false;
+            weak_this->immediate_flush_scheduled_ = false;
           }
           weak_this->FlushPendingCommitDataRequests();
         },
@@ -506,12 +529,12 @@ bool SharedMemoryArbiterImpl::TryDirectPatchLocked(
 
 void SharedMemoryArbiterImpl::SetBatchCommitsDuration(
     uint32_t batch_commits_duration_ms) {
-  std::lock_guard<std::mutex> scoped_lock(lock_);
+  std::lock_guard<base::MaybeRtMutex> scoped_lock(lock_);
   batch_commits_duration_ms_ = batch_commits_duration_ms;
 }
 
 bool SharedMemoryArbiterImpl::EnableDirectSMBPatching() {
-  std::lock_guard<std::mutex> scoped_lock(lock_);
+  std::lock_guard<base::MaybeRtMutex> scoped_lock(lock_);
   if (!direct_patching_supported_by_service_) {
     return false;
   }
@@ -520,7 +543,7 @@ bool SharedMemoryArbiterImpl::EnableDirectSMBPatching() {
 }
 
 void SharedMemoryArbiterImpl::SetDirectSMBPatchingSupportedByService() {
-  std::lock_guard<std::mutex> scoped_lock(lock_);
+  std::lock_guard<base::MaybeRtMutex> scoped_lock(lock_);
   direct_patching_supported_by_service_ = true;
 }
 
@@ -537,7 +560,7 @@ void SharedMemoryArbiterImpl::FlushPendingCommitDataRequests(
     std::function<void()> callback) {
   std::unique_ptr<CommitDataRequest> req;
   {
-    std::unique_lock<std::mutex> scoped_lock(lock_);
+    std::unique_lock<base::MaybeRtMutex> scoped_lock(lock_);
 
     // Flushing is only supported while |fully_bound_|, and there may still be
     // unbound startup trace writers. If so, skip the commit for now - it'll be
@@ -612,7 +635,11 @@ void SharedMemoryArbiterImpl::FlushPendingCommitDataRequests(
   }  // scoped_lock
 
   if (req) {
-    producer_endpoint_->CommitData(*req, callback);
+    if (use_shmem_emulation_) {
+      CommitDataWithSplitting(std::move(req), std::move(callback));
+    } else {
+      producer_endpoint_->CommitData(*req, std::move(callback));
+    }
   } else if (callback) {
     // If |req| was nullptr, it means that an enqueued deferred commit was
     // executed just before this. At this point send an empty commit request
@@ -622,8 +649,62 @@ void SharedMemoryArbiterImpl::FlushPendingCommitDataRequests(
   }
 }
 
+void SharedMemoryArbiterImpl::CommitDataWithSplitting(
+    std::unique_ptr<CommitDataRequest> req,
+    std::function<void()> callback) {
+  PERFETTO_DCHECK(use_shmem_emulation_);
+
+  // If the request is small enough to be sent in a single IPC
+  // avoid the request splitting.
+  uint32_t total_bytes = 0;
+  for (const auto& ctm : req->chunks_to_move()) {
+    total_bytes += static_cast<uint32_t>(ctm.data().size());
+  }
+  if (total_bytes < kMaxCommitDataRequestChunkSize) {
+    producer_endpoint_->CommitData(*req, std::move(callback));
+    return;
+  }
+
+  uint32_t current_req_bytes = 0;
+  auto split_req = std::make_unique<CommitDataRequest>();
+
+  for (auto& ctm : *req->mutable_chunks_to_move()) {
+    // If the pending requests exceed the size of the IPC buffer, then
+    // split them into multiple commits to avoid an |IPC Frame too large|
+    // error on the receiving side. This is based on the fact that chunks
+    // cannot be greater than |kMaxPageSize| in size, which is less than
+    // |kIPCBufferSize|. We provide 512-bytes of headroom for message
+    // overhead.
+    if (current_req_bytes + ctm.data().size() >=
+        kMaxCommitDataRequestChunkSize) {
+      producer_endpoint_->CommitData(*split_req);
+      split_req.reset(new CommitDataRequest());
+      current_req_bytes = 0;
+    }
+
+    current_req_bytes += ctm.data().size();
+    auto* new_ctm = split_req->add_chunks_to_move();
+    new_ctm->set_page(ctm.page());
+    new_ctm->set_chunk(ctm.chunk());
+    new_ctm->set_target_buffer(ctm.target_buffer());
+    new_ctm->set_chunk_incomplete(ctm.chunk_incomplete());
+    new_ctm->set_data(ctm.data());
+  }
+
+  // In shmem emulation mode, the pending commit data requests splitting
+  // is done on a best effort basis, meaning that although rare it is
+  // possible for the last commit data request to exceed the
+  // |kIPCBufferSize| since, we aren't checking the size of the chunk
+  // patches.
+  *split_req->mutable_chunks_to_patch() =
+      std::move(*req->mutable_chunks_to_patch());
+  split_req->set_flush_request_id(req->flush_request_id());
+
+  producer_endpoint_->CommitData(*split_req, std::move(callback));
+}
+
 bool SharedMemoryArbiterImpl::TryShutdown() {
-  std::lock_guard<std::mutex> scoped_lock(lock_);
+  std::lock_guard<base::MaybeRtMutex> scoped_lock(lock_);
   did_shutdown_ = true;
   // Shutdown is safe if there are no active trace writers for this arbiter.
   return active_writer_ids_.IsEmpty();
@@ -652,7 +733,7 @@ void SharedMemoryArbiterImpl::BindToProducerEndpoint(
   bool should_flush = false;
   std::function<void()> flush_callback;
   {
-    std::lock_guard<std::mutex> scoped_lock(lock_);
+    std::lock_guard<base::MaybeRtMutex> scoped_lock(lock_);
     PERFETTO_CHECK(!fully_bound_);
     PERFETTO_CHECK(!producer_endpoint_ && !task_runner_);
 
@@ -691,7 +772,7 @@ void SharedMemoryArbiterImpl::BindStartupTargetBuffer(
     BufferID target_buffer_id) {
   PERFETTO_DCHECK(target_buffer_id > 0);
 
-  std::unique_lock<std::mutex> scoped_lock(lock_);
+  std::unique_lock<base::MaybeRtMutex> scoped_lock(lock_);
 
   // We should already be bound to an endpoint.
   PERFETTO_CHECK(producer_endpoint_);
@@ -704,7 +785,7 @@ void SharedMemoryArbiterImpl::BindStartupTargetBuffer(
 
 void SharedMemoryArbiterImpl::AbortStartupTracingForReservation(
     uint16_t target_buffer_reservation_id) {
-  std::unique_lock<std::mutex> scoped_lock(lock_);
+  std::unique_lock<base::MaybeRtMutex> scoped_lock(lock_);
 
   // If we are already bound to an arbiter, we may need to flush after aborting
   // the session, and thus should be running on the arbiter's task runner.
@@ -733,7 +814,7 @@ void SharedMemoryArbiterImpl::AbortStartupTracingForReservation(
 }
 
 void SharedMemoryArbiterImpl::BindStartupTargetBufferImpl(
-    std::unique_lock<std::mutex> scoped_lock,
+    std::unique_lock<base::MaybeRtMutex> scoped_lock,
     uint16_t target_buffer_reservation_id,
     BufferID target_buffer_id) {
   // We should already be bound to an endpoint if the target buffer is valid.
@@ -794,7 +875,7 @@ void SharedMemoryArbiterImpl::BindStartupTargetBufferImpl(
 }
 
 SharedMemoryArbiterImpl::Stats SharedMemoryArbiterImpl::GetStats() {
-  std::lock_guard<std::mutex> scoped_lock(lock_);
+  std::lock_guard<base::MaybeRtMutex> scoped_lock(lock_);
   Stats res;
 
   for (size_t page_idx = 0; page_idx < shmem_abi_.num_pages(); page_idx++) {
@@ -850,7 +931,7 @@ void SharedMemoryArbiterImpl::NotifyFlushComplete(FlushRequestID req_id) {
   base::TaskRunner* task_runner_to_commit_on = nullptr;
 
   {
-    std::lock_guard<std::mutex> scoped_lock(lock_);
+    std::lock_guard<base::MaybeRtMutex> scoped_lock(lock_);
     // If a commit_data_req_ exists it means that somebody else already posted a
     // FlushPendingCommitDataRequests() task.
     if (!commit_data_req_) {
@@ -879,6 +960,33 @@ void SharedMemoryArbiterImpl::NotifyFlushComplete(FlushRequestID req_id) {
   }
 }
 
+void SharedMemoryArbiterImpl::ScrapeEmulatedSharedMemoryBuffer(
+    const std::map<WriterID, BufferID>& buffer_for_writers) {
+  PERFETTO_CHECK(use_shmem_emulation_);
+
+  // This function must be called on the IPC thread.
+  PERFETTO_CHECK(task_runner_->RunsTasksOnCurrentThread());
+
+  CommitDataRequest commit_req;
+  ForEachScrapableChunk(&shmem_abi_, [&](SharedMemoryABI::Chunk* chunk,
+                                         bool chunk_complete, auto, auto) {
+    const auto writer = buffer_for_writers.find(chunk->writer_id());
+    if (writer == buffer_for_writers.end())
+      return;
+    BufferID target_buffer_id = writer->second;
+    auto* ctm = commit_req.add_chunks_to_move();
+    auto page_and_chunk = shmem_abi_.GetPageAndChunkIndex(*chunk);
+    ctm->set_page(static_cast<uint32_t>(page_and_chunk.first));
+    ctm->set_chunk(static_cast<uint32_t>(page_and_chunk.second));
+    ctm->set_target_buffer(target_buffer_id);
+    ctm->set_data(chunk->begin(), chunk->size());
+    ctm->set_chunk_incomplete(!chunk_complete);
+  });
+  if (commit_req.chunks_to_move_size() == 0)
+    return;
+  producer_endpoint_->CommitData(commit_req);
+}
+
 std::unique_ptr<TraceWriter> SharedMemoryArbiterImpl::CreateTraceWriterInternal(
     MaybeUnboundBufferID target_buffer,
     BufferExhaustedPolicy buffer_exhausted_policy) {
@@ -886,7 +994,7 @@ std::unique_ptr<TraceWriter> SharedMemoryArbiterImpl::CreateTraceWriterInternal(
   base::TaskRunner* task_runner_to_register_on = nullptr;
 
   {
-    std::lock_guard<std::mutex> scoped_lock(lock_);
+    std::lock_guard<base::MaybeRtMutex> scoped_lock(lock_);
     if (did_shutdown_)
       return std::unique_ptr<TraceWriter>(new NullTraceWriter());
 
@@ -916,7 +1024,8 @@ std::unique_ptr<TraceWriter> SharedMemoryArbiterImpl::CreateTraceWriterInternal(
       fully_bound_ = false;
       was_always_bound_ = false;
     } else if (target_buffer != kInvalidBufferId) {
-      // Trace writer is bound, so arbiter should be bound to an endpoint, too.
+      // Trace writer is bound, so arbiter should be bound to an endpoint,
+      // too.
       PERFETTO_CHECK(producer_endpoint_ && task_runner_);
       task_runner_to_register_on = task_runner_;
     }
@@ -949,20 +1058,20 @@ void SharedMemoryArbiterImpl::ReleaseWriterID(WriterID id) {
   base::TaskRunner* task_runner = nullptr;
   base::WeakPtr<SharedMemoryArbiterImpl> weak_this;
   {
-    std::lock_guard<std::mutex> scoped_lock(lock_);
+    std::lock_guard<base::MaybeRtMutex> scoped_lock(lock_);
     active_writer_ids_.Free(id);
 
     auto it = pending_writers_.find(id);
     if (it != pending_writers_.end()) {
-      // Writer hasn't been bound yet and thus also not yet registered with the
-      // service.
+      // Writer hasn't been bound yet and thus also not yet registered with
+      // the service.
       pending_writers_.erase(it);
       return;
     }
 
     // A trace writer from an aborted session may be destroyed before the
-    // arbiter is bound to a task runner. In that case, it was never registered
-    // with the service.
+    // arbiter is bound to a task runner. In that case, it was never
+    // registered with the service.
     if (!task_runner_)
       return;
 
@@ -1016,8 +1125,8 @@ bool SharedMemoryArbiterImpl::UpdateFullyBoundLocked() {
     PERFETTO_DCHECK(!fully_bound_);
     return false;
   }
-  // We're fully bound if all target buffer reservations have a valid associated
-  // BufferID.
+  // We're fully bound if all target buffer reservations have a valid
+  // associated BufferID.
   fully_bound_ = std::none_of(
       target_buffer_reservations_.begin(), target_buffer_reservations_.end(),
       [](std::pair<MaybeUnboundBufferID, TargetBufferReservation> entry) {

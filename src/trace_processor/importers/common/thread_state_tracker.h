@@ -18,6 +18,7 @@
 #define SRC_TRACE_PROCESSOR_IMPORTERS_COMMON_THREAD_STATE_TRACKER_H_
 
 #include "src/trace_processor/storage/trace_storage.h"
+#include "src/trace_processor/tables/sched_tables_py.h"
 #include "src/trace_processor/types/destructible.h"
 #include "src/trace_processor/types/trace_processor_context.h"
 
@@ -120,6 +121,9 @@ class ThreadStateTracker : public Destructible {
     return utid < prev_row_numbers_for_thread_.size() &&
            prev_row_numbers_for_thread_[utid].has_value();
   }
+
+  std::optional<tables::ThreadStateTable::RowReference> GetLastRowRef(
+      UniqueTid utid);
 
   tables::ThreadStateTable::RowReference RowNumToRef(
       tables::ThreadStateTable::RowNumber row_number) {

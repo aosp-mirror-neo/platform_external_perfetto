@@ -12,21 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import './help_modal.scss';
 import m from 'mithril';
-import {assertExists} from '../base/logging';
+import {assertExists} from '../base/assert';
 import {AppImpl} from '../core/app_impl';
 import {HotkeyGlyphs, Keycap} from '../widgets/hotkey_glyphs';
 import {showModal} from '../widgets/modal';
 import {Spinner} from '../widgets/spinner';
 import {
-  KeyboardLayoutMap,
+  type KeyboardLayoutMap,
   nativeKeyboardLayoutMap,
   NotSupportedError,
 } from '../base/keyboard_layout_map';
-import {KeyMapping} from './viewer_page/wasd_navigation_handler';
-import {raf} from '../core/raf_scheduler';
+import {KeyMapping} from '../base/wasd_key_mapping';
 
-export function toggleHelp() {
+export function toggleHelp(): void {
   AppImpl.instance.analytics.logEvent('User Actions', 'Show help');
   showModal({
     title: 'Perfetto Help',
@@ -54,7 +54,7 @@ class KeyMappingsHelp implements m.ClassComponent {
     nativeKeyboardLayoutMap()
       .then((keyMap: KeyboardLayoutMap) => {
         this.keyMap = keyMap;
-        raf.scheduleFullRedraw();
+        m.redraw();
       })
       .catch((e) => {
         if (
@@ -69,7 +69,7 @@ class KeyMappingsHelp implements m.ClassComponent {
           // The alternative would be to show key mappings for all keyboard
           // layouts which is not feasible.
           this.keyMap = new EnglishQwertyKeyboardLayoutMap();
-          raf.scheduleFullRedraw();
+          m.redraw();
         } else {
           // Something unexpected happened. Either the browser doesn't conform
           // to the keyboard API spec, or the keyboard API spec has changed!
@@ -158,7 +158,8 @@ class KeyMappingsHelp implements m.ClassComponent {
       m('h2', 'Command Hotkeys'),
       m(
         'table',
-        AppImpl.instance.commands.commands
+        AppImpl.instance.commands
+          .getCommands()
           .filter(({defaultHotkey}) => defaultHotkey)
           .sort((a, b) => a.name.localeCompare(b.name))
           .map(({defaultHotkey, name}) => {

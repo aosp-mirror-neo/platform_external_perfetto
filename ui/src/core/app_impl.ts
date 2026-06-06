@@ -13,33 +13,41 @@
 // limitations under the License.
 
 import {AsyncLimiter} from '../base/async_limiter';
-import {assertExists, assertTrue} from '../base/logging';
-import {createProxy, getOrCreate} from '../base/utils';
+import {defer} from '../base/deferred';
+import {assertExists, assertTrue} from '../base/assert';
 import {ServiceWorkerController} from '../frontend/service_worker_controller';
-import {App} from '../public/app';
-import {SqlPackage} from '../public/extra_sql_packages';
-import {FeatureFlagManager, FlagSettings} from '../public/feature_flag';
-import {PageHandler} from '../public/page';
-import {Raf} from '../public/raf';
-import {RouteArgs} from '../public/route_schema';
-import {Setting, SettingsManager} from '../public/settings';
-import {DurationPrecision, TimestampFormat} from '../public/timeline';
-import {NewEngineMode} from '../trace_processor/engine';
-import {AnalyticsInternal, initAnalytics} from './analytics_impl';
-import {CommandManagerImpl} from './command_manager';
+import type {App} from '../public/app';
+import type {SqlPackage} from '../public/extra_sql_packages';
+import type {FeatureFlagManager, FlagSettings} from '../public/feature_flag';
+import type {Raf} from '../public/raf';
+import type {RouteArgs} from '../public/route_schema';
+import type {Setting} from '../public/settings';
+import type {TraceStream} from '../public/stream';
+import type {DurationPrecision, TimestampFormat} from '../public/timeline';
+import type {NewEngineMode} from '../trace_processor/engine';
+import {type AnalyticsInternal, initAnalytics} from './analytics_impl';
+import {
+  type CommandInvocation,
+  CommandManagerImpl,
+  type Macro,
+} from './command_manager';
 import {featureFlags} from './feature_flags';
 import {loadTrace} from './load_trace';
 import {OmniboxManagerImpl} from './omnibox_manager';
 import {PageManagerImpl} from './page_manager';
 import {PerfManager} from './perf_manager';
-import {CORE_PLUGIN_ID, PluginManagerImpl} from './plugin_manager';
+import {PluginManagerImpl} from './plugin_manager';
 import {raf} from './raf_scheduler';
 import {Router} from './router';
-import {SettingsManagerImpl} from './settings_manager';
+import type {SettingsManagerImpl} from './settings_manager';
+import {SidePanelManagerImpl} from './side_panel_manager';
 import {SidebarManagerImpl} from './sidebar_manager';
-import {SerializedAppState} from './state_serialization_schema';
-import {TraceContext, TraceImpl} from './trace_impl';
-import {TraceArrayBufferSource, TraceSource} from './trace_source';
+import type {SerializedAppState} from './state_serialization_schema';
+import type {TraceImpl} from './trace_impl';
+import type {TraceArrayBufferSource, TraceSource} from './trace_source';
+import {TaskTrackerImpl} from '../frontend/task_tracker/task_tracker';
+import type {Embedder} from './embedder/embedder';
+import {createEmbedder} from './embedder/create_embedder';
 
 export type OpenTraceArrayBufArgs = Omit<
   Omit<TraceArrayBufferSource, 'type'>,
@@ -54,6 +62,9 @@ export interface AppInitArgs {
   readonly timestampFormatSetting: Setting<TimestampFormat>;
   readonly durationPrecisionSetting: Setting<DurationPrecision>;
   readonly timezoneOverrideSetting: Setting<string>;
+  readonly analyticsSetting: Setting<boolean>;
+  readonly startupCommandsSetting: Setting<CommandInvocation[]>;
+  readonly enforceStartupCommandAllowlistSetting: Setting<boolean>;
 }
 
 /**
@@ -64,17 +75,17 @@ export interface AppInitArgs {
  * This class is only exposed to TraceImpl, nobody else should refer to this
  * and should use AppImpl instead.
  */
-export class AppContext {
-  // The per-plugin instances of AppImpl (including the CORE_PLUGIN one).
-  private readonly pluginInstances = new Map<string, AppImpl>();
-  readonly commandMgr = new CommandManagerImpl();
-  readonly omniboxMgr = new OmniboxManagerImpl();
-  readonly pageMgr = new PageManagerImpl();
-  readonly sidebarMgr: SidebarManagerImpl;
-  readonly pluginMgr: PluginManagerImpl;
-  readonly perfMgr = new PerfManager();
+export class AppImpl implements App {
+  readonly omnibox = new OmniboxManagerImpl();
+  readonly commands = new CommandManagerImpl(this.omnibox);
+  readonly pages: PageManagerImpl;
+  readonly sidebar: SidebarManagerImpl;
+  readonly plugins: PluginManagerImpl;
+  readonly sidePanel = new SidePanelManagerImpl();
+  readonly perfDebugging = new PerfManager();
   readonly analytics: AnalyticsInternal;
-  readonly serviceWorkerController: ServiceWorkerController;
+  readonly serviceWorkerController = new ServiceWorkerController();
+  readonly taskTracker = new TaskTrackerImpl();
   httpRpc = {
     newEngineMode: 'USE_HTTP_RPC_IF_AVAILABLE' as NewEngineMode,
     httpRpcAvailable: false,
@@ -85,29 +96,47 @@ export class AppContext {
   readonly embeddedMode: boolean;
   readonly testingMode: boolean;
   readonly openTraceAsyncLimiter = new AsyncLimiter();
-  readonly settingsManager: SettingsManagerImpl;
+  readonly settings: SettingsManagerImpl;
+  readonly embedder: Embedder;
 
-  // This is normally empty and is injected with extra google-internal packages
-  // via is_internal_user.js
-  extraSqlPackages: SqlPackage[] = [];
+  // The current active trace (if any).
+  private _activeTrace: TraceImpl | undefined;
 
-  // The currently open trace.
-  currentTrace?: TraceContext;
+  // Extra SQL packages injected from extensions.
+  private _sqlPackagesPromises = new Array<
+    Promise<ReadonlyArray<SqlPackage>>
+  >();
 
-  private static _instance: AppContext;
+  // Protobuf descriptor sets as Base64-encoded strings injected from extensions.
+  private _protoDescriptorsPromises = new Array<
+    Promise<ReadonlyArray<string>>
+  >();
 
-  static initialize(initArgs: AppInitArgs): AppContext {
-    assertTrue(AppContext._instance === undefined);
-    return (AppContext._instance = new AppContext(initArgs));
+  // Command macros. Injected from extensions.
+  private _macrosPromises = new Array<
+    Promise<ReadonlyArray<Macro & {source?: string}>>
+  >();
+
+  // Initializes the singleton instance - must be called only once and before
+  // AppImpl.instance is used.
+  static initialize(initArgs: AppInitArgs): AppImpl {
+    assertTrue(AppImpl._instance === undefined);
+    AppImpl._instance = new AppImpl(initArgs);
+    return AppImpl._instance;
   }
 
-  static get instance(): AppContext {
-    return assertExists(AppContext._instance);
+  // Singleton.
+  private static _instance: AppImpl;
+  static get instance(): AppImpl {
+    return assertExists(AppImpl._instance);
   }
 
   readonly timestampFormat: Setting<TimestampFormat>;
   readonly durationPrecision: Setting<DurationPrecision>;
   readonly timezoneOverride: Setting<string>;
+  readonly startupCommandsSetting: Setting<CommandInvocation[]>;
+  readonly enforceStartupCommandAllowlistSetting: Setting<boolean>;
+  private _isInternalUser?: boolean;
 
   // This constructor is invoked only once, when frontend/index.ts invokes
   // AppMainImpl.initialize().
@@ -115,162 +144,68 @@ export class AppContext {
     this.timestampFormat = initArgs.timestampFormatSetting;
     this.durationPrecision = initArgs.durationPrecisionSetting;
     this.timezoneOverride = initArgs.timezoneOverrideSetting;
-    this.settingsManager = initArgs.settingsManager;
+    this.startupCommandsSetting = initArgs.startupCommandsSetting;
+    this.enforceStartupCommandAllowlistSetting =
+      initArgs.enforceStartupCommandAllowlistSetting;
+    this.settings = initArgs.settingsManager;
     this.initArgs = initArgs;
     this.initialRouteArgs = initArgs.initialRouteArgs;
-    this.serviceWorkerController = new ServiceWorkerController();
     this.embeddedMode = this.initialRouteArgs.mode === 'embedded';
     this.testingMode =
       self.location !== undefined &&
       self.location.search.indexOf('testing=1') >= 0;
-    this.sidebarMgr = new SidebarManagerImpl({
+    this.sidebar = new SidebarManagerImpl({
       disabled: this.embeddedMode,
       hidden: this.initialRouteArgs.hideSidebar,
     });
-    this.analytics = initAnalytics(this.testingMode, this.embeddedMode);
-    this.pluginMgr = new PluginManagerImpl({
-      forkForPlugin: (pluginId) => this.forPlugin(pluginId),
-      get trace() {
-        return AppImpl.instance.trace;
-      },
-    });
+    this.embedder = createEmbedder();
+    this.plugins = new PluginManagerImpl(this.embedder.defaultPlugins);
+    this.analytics = initAnalytics(
+      this.testingMode,
+      this.embeddedMode,
+      initArgs.analyticsSetting.get(),
+      this.embedder.analyticsId,
+    );
+    this.pages = new PageManagerImpl(this.analytics);
   }
 
-  // Gets or creates an instance of AppImpl backed by the current AppContext
-  // for the given plugin.
-  forPlugin(pluginId: string) {
-    return getOrCreate(this.pluginInstances, pluginId, () => {
-      return new AppImpl(this, pluginId);
-    });
+  setActiveTrace(trace: TraceImpl) {
+    this.closeCurrentTrace();
+    this._activeTrace = trace;
   }
 
   closeCurrentTrace() {
-    this.omniboxMgr.reset(/* focus= */ false);
+    this.omnibox.reset(/* focus= */ false);
 
-    if (this.currentTrace !== undefined) {
+    if (this._activeTrace) {
       // This will trigger the unregistration of trace-scoped commands and
       // sidebar menuitems (and few similar things).
-      this.currentTrace[Symbol.dispose]();
-      this.currentTrace = undefined;
+      this._activeTrace[Symbol.dispose]();
+      this._activeTrace = undefined;
     }
   }
 
-  // Called by trace_loader.ts soon after it has created a new TraceImpl.
-  setActiveTrace(traceCtx: TraceContext) {
-    // In 99% this closeCurrentTrace() call is not needed because the real one
-    // is performed by openTrace() in this file. However in some rare cases we
-    // might end up loading a trace while another one is still loading, and this
-    // covers races in that case.
-    this.closeCurrentTrace();
-    this.currentTrace = traceCtx;
-  }
-}
-
-/*
- * Every plugin gets its own instance. This is how we keep track
- * what each plugin is doing and how we can blame issues on particular
- * plugins.
- * The instance exists for the whole duration a plugin is active.
- */
-
-export class AppImpl implements App {
-  readonly pluginId: string;
-  readonly initialPluginRouteArgs: {
-    [key: string]: number | boolean | string;
-  };
-  private readonly appCtx: AppContext;
-  private readonly pageMgrProxy: PageManagerImpl;
-
-  // Invoked by frontend/index.ts.
-  static initialize(args: AppInitArgs) {
-    AppContext.initialize(args).forPlugin(CORE_PLUGIN_ID);
+  get isInternalUser() {
+    if (this._isInternalUser === undefined) {
+      this._isInternalUser = localStorage.getItem('isInternalUser') === '1';
+    }
+    return this._isInternalUser;
   }
 
-  // Gets access to the one instance that the core can use. Note that this is
-  // NOT the only instance, as other AppImpl instance will be created for each
-  // plugin.
-  static get instance(): AppImpl {
-    return AppContext.instance.forPlugin(CORE_PLUGIN_ID);
-  }
-
-  // Only called by AppContext.forPlugin().
-  constructor(appCtx: AppContext, pluginId: string) {
-    this.appCtx = appCtx;
-    this.pluginId = pluginId;
-
-    const args: {[key: string]: string | number | boolean} = {};
-    this.initialPluginRouteArgs = Object.entries(
-      appCtx.initialRouteArgs,
-    ).reduce((result, [key, value]) => {
-      // Create a regex to match keys starting with pluginId
-      const regex = new RegExp(`^${pluginId}:(.+)$`);
-      const match = key.match(regex);
-
-      // Only include entries that match the regex and have the right value type
-      if (match && ['string', 'number', 'boolean'].includes(typeof value)) {
-        const newKey = match[1];
-        // Use the capture group (what comes after the prefix) as the new key
-        result[newKey] = value;
-      }
-      return result;
-    }, args);
-
-    this.pageMgrProxy = createProxy(this.appCtx.pageMgr, {
-      registerPage(pageHandler: PageHandler): Disposable {
-        return appCtx.pageMgr.registerPage({
-          ...pageHandler,
-          pluginId,
-        });
-      },
+  setIsInternalUser(promise: Promise<boolean>) {
+    promise.then((value) => {
+      this._isInternalUser = value;
+      localStorage.setItem('isInternalUser', value ? '1' : '0');
+      raf.scheduleFullRedraw();
     });
   }
 
-  forPlugin(pluginId: string): AppImpl {
-    return this.appCtx.forPlugin(pluginId);
-  }
-
-  get commands(): CommandManagerImpl {
-    return this.appCtx.commandMgr;
-  }
-
-  get sidebar(): SidebarManagerImpl {
-    return this.appCtx.sidebarMgr;
-  }
-
-  get omnibox(): OmniboxManagerImpl {
-    return this.appCtx.omniboxMgr;
-  }
-
-  get plugins(): PluginManagerImpl {
-    return this.appCtx.pluginMgr;
-  }
-
-  get analytics(): AnalyticsInternal {
-    return this.appCtx.analytics;
-  }
-
-  get pages(): PageManagerImpl {
-    return this.pageMgrProxy;
-  }
-
   get trace(): TraceImpl | undefined {
-    return this.appCtx.currentTrace?.forPlugin(this.pluginId);
+    return this._activeTrace;
   }
 
   get raf(): Raf {
     return raf;
-  }
-
-  get httpRpc() {
-    return this.appCtx.httpRpc;
-  }
-
-  get initialRouteArgs(): RouteArgs {
-    return this.appCtx.initialRouteArgs;
-  }
-
-  get settings(): SettingsManager {
-    return this.appCtx.settingsManager;
   }
 
   get featureFlags(): FeatureFlagManager {
@@ -279,30 +214,34 @@ export class AppImpl implements App {
     };
   }
 
-  openTraceFromFile(file: File): void {
-    this.openTrace({type: 'FILE', file});
+  openTraceFromFile(file: File) {
+    return this.openTrace({type: 'FILE', file});
   }
 
-  openTraceFromMultipleFiles(files: ReadonlyArray<File>): void {
-    this.openTrace({type: 'MULTIPLE_FILES', files});
+  openTraceFromMultipleFiles(files: ReadonlyArray<File>) {
+    return this.openTrace({type: 'MULTIPLE_FILES', files});
   }
 
   openTraceFromUrl(url: string, serializedAppState?: SerializedAppState) {
-    this.openTrace({type: 'URL', url, serializedAppState});
+    return this.openTrace({type: 'URL', url, serializedAppState});
+  }
+
+  openTraceFromStream(stream: TraceStream) {
+    return this.openTrace({type: 'STREAM', stream});
   }
 
   openTraceFromBuffer(
     args: OpenTraceArrayBufArgs,
     serializedAppState?: SerializedAppState,
-  ): void {
-    this.openTrace({...args, type: 'ARRAY_BUFFER', serializedAppState});
+  ) {
+    return this.openTrace({...args, type: 'ARRAY_BUFFER', serializedAppState});
   }
 
-  openTraceFromHttpRpc(): void {
-    this.openTrace({type: 'HTTP_RPC'});
+  openTraceFromHttpRpc() {
+    return this.openTrace({type: 'HTTP_RPC'});
   }
 
-  private async openTrace(src: TraceSource) {
+  private async openTrace(src: TraceSource): Promise<TraceImpl> {
     if (src.type === 'ARRAY_BUFFER' && src.buffer instanceof Uint8Array) {
       // Even though the type of `buffer` is ArrayBuffer, it's possible to
       // accidentally pass a Uint8Array here, because the interface of
@@ -321,15 +260,20 @@ export class AppImpl implements App {
       }
     }
 
+    const result = defer<TraceImpl>();
+
     // Rationale for asyncLimiter: openTrace takes several seconds and involves
     // a long sequence of async tasks (e.g. invoking plugins' onLoad()). These
     // tasks cannot overlap if the user opens traces in rapid succession, as
     // they will mess up the state of registries. So once we start, we must
     // complete trace loading (we don't bother supporting cancellations. If the
     // user is too bothered, they can reload the tab).
-    this.appCtx.openTraceAsyncLimiter.schedule(async () => {
-      this.appCtx.closeCurrentTrace();
-      this.appCtx.isLoadingTrace = true;
+    await this.openTraceAsyncLimiter.schedule(async () => {
+      // Wait for extras parsing descriptors to be loaded
+      // via is_internal_user.js. This prevents a race condition where
+      // trace loading would otherwise begin before this data is available.
+      this.closeCurrentTrace();
+      this.isLoadingTrace = true;
       try {
         // loadTrace() in trace_loader.ts will do the following:
         // - Create a new engine.
@@ -338,61 +282,62 @@ export class AppImpl implements App {
         // - Call AppImpl.setActiveTrace(TraceImpl)
         // - Continue with the trace loading logic (track decider, plugins, etc)
         // - Resolve the promise when everything is done.
-        await loadTrace(this, src);
+        const trace = await loadTrace(this, src);
         this.omnibox.reset(/* focus= */ false);
         // loadTrace() internally will call setActiveTrace() and change our
         // _currentTrace in the middle of its ececution. We cannot wait for
         // loadTrace to be finished before setting it because some internal
         // implementation details of loadTrace() rely on that trace to be current
         // to work properly (mainly the router hash uuid).
+        result.resolve(trace);
+      } catch (error) {
+        result.reject(error);
       } finally {
-        this.appCtx.isLoadingTrace = false;
+        this.isLoadingTrace = false;
         raf.scheduleFullRedraw();
       }
     });
-  }
-
-  // Called by trace_loader.ts soon after it has created a new TraceImpl.
-  setActiveTrace(traceImpl: TraceImpl) {
-    this.appCtx.setActiveTrace(traceImpl.__traceCtxForApp);
-  }
-
-  closeCurrentTrace() {
-    this.appCtx.closeCurrentTrace();
-  }
-
-  get embeddedMode(): boolean {
-    return this.appCtx.embeddedMode;
-  }
-
-  get testingMode(): boolean {
-    return this.appCtx.testingMode;
-  }
-
-  get isLoadingTrace() {
-    return this.appCtx.isLoadingTrace;
-  }
-
-  get extraSqlPackages(): SqlPackage[] {
-    return this.appCtx.extraSqlPackages;
-  }
-
-  get perfDebugging(): PerfManager {
-    return this.appCtx.perfMgr;
-  }
-
-  get serviceWorkerController(): ServiceWorkerController {
-    return this.appCtx.serviceWorkerController;
-  }
-
-  // Nothing other than TraceImpl's constructor should ever refer to this.
-  // This is necessary to avoid circular dependencies between trace_impl.ts
-  // and app_impl.ts.
-  get __appCtxForTrace() {
-    return this.appCtx;
+    return result;
   }
 
   navigate(newHash: string): void {
     Router.navigate(newHash);
+  }
+
+  addSqlPackages(
+    args: ReadonlyArray<SqlPackage> | Promise<ReadonlyArray<SqlPackage>>,
+  ) {
+    this._sqlPackagesPromises.push(Promise.resolve(args));
+  }
+
+  async sqlPackages(): Promise<ReadonlyArray<SqlPackage>> {
+    return Promise.all(this._sqlPackagesPromises).then((pkgs) =>
+      pkgs.flatMap((p) => p),
+    );
+  }
+
+  addProtoDescriptors(
+    args: ReadonlyArray<string> | Promise<ReadonlyArray<string>>,
+  ) {
+    this._protoDescriptorsPromises.push(Promise.resolve(args));
+  }
+
+  async protoDescriptors(): Promise<ReadonlyArray<string>> {
+    return Promise.all(this._protoDescriptorsPromises).then((desc) =>
+      desc.flatMap((d) => d),
+    );
+  }
+
+  addMacros(
+    args:
+      | ReadonlyArray<Macro & {source?: string}>
+      | Promise<ReadonlyArray<Macro & {source?: string}>>,
+  ) {
+    this._macrosPromises.push(Promise.resolve(args));
+  }
+
+  async macros(): Promise<ReadonlyArray<Macro & {source?: string}>> {
+    const macrosArray = await Promise.all(this._macrosPromises);
+    return macrosArray.flat();
   }
 }

@@ -12,16 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import {assertExists, assertTrue} from '../base/logging';
-import {time, Time, TimeSpan} from '../base/time';
+import {assertExists, assertTrue} from '../base/assert';
+import {type time, Time, TimeSpan} from '../base/time';
 import {cacheTrace} from './cache_manager';
-import {Cpu} from '../base/multi_machine_trace';
 import {
   getEnabledMetatracingCategories,
   isMetatracingEnabled,
 } from './metatracing';
 import {featureFlags} from './feature_flags';
-import {Engine, EngineBase} from '../trace_processor/engine';
+import type {Engine, EngineBase} from '../trace_processor/engine';
 import {HttpRpcEngine} from '../trace_processor/http_rpc_engine';
 import {
   LONG,
@@ -36,18 +35,27 @@ import {
   TraceFileStream,
   TraceHttpStream,
   TraceMultipleFilesStream,
-  TraceStream,
 } from '../core/trace_stream';
+import type {TraceStream} from '../public/stream';
 import {
   deserializeAppStatePhase1,
   deserializeAppStatePhase2,
 } from './state_serialization';
-import {AppImpl} from './app_impl';
+import type {AppImpl} from './app_impl';
 import {raf} from './raf_scheduler';
 import {TraceImpl} from './trace_impl';
-import {TraceSource} from './trace_source';
+import type {TraceSource} from './trace_source';
 import {Router} from '../core/router';
-import {TraceInfoImpl} from './trace_info_impl';
+import type {TraceInfoImpl} from './trace_info_impl';
+import {base64Decode} from '../base/string_utils';
+import {
+  parseUrlCommands,
+  StartupCommandNotAllowedError,
+} from './command_manager';
+import {HighPrecisionTimeSpan} from '../base/high_precision_time_span';
+import {sha1} from '../base/hash';
+import {showModal} from '../widgets/modal';
+import m from 'mithril';
 
 const ENABLE_CHROME_RELIABLE_RANGE_ZOOM_FLAG = featureFlags.register({
   id: 'enableChromeReliableRangeZoom',
@@ -89,6 +97,13 @@ const FTRACE_DROP_UNTIL_FLAG = featureFlags.register({
   description:
     'Drop ftrace events until all per-cpu data streams are known to be valid',
   defaultValue: true,
+});
+const FORCE_FULL_SORT_FLAG = featureFlags.register({
+  id: 'forceFullSort',
+  name: 'Force full sort',
+  description:
+    'Forces the trace processor into performing a full sort ignoring any windowing logic',
+  defaultValue: false,
 });
 
 // TODO(stevegolton): Move this into some global "SQL extensions" file and
@@ -134,6 +149,11 @@ async function createEngine(
   if (app.httpRpc.newEngineMode === 'USE_HTTP_RPC_IF_AVAILABLE') {
     useRpc = (await HttpRpcEngine.checkConnection()).connected;
   }
+
+  const descriptorBlobs: Uint8Array[] = [];
+  for (const b64Str of await app.protoDescriptors()) {
+    descriptorBlobs.push(base64Decode(b64Str));
+  }
   let engine;
   if (useRpc) {
     console.log('Opening trace using native accelerator over HTTP+RPC');
@@ -147,6 +167,8 @@ async function createEngine(
       ingestFtraceInRawTable: INGEST_FTRACE_IN_RAW_TABLE_FLAG.get(),
       analyzeTraceProtoContent: ANALYZE_TRACE_PROTO_CONTENT_FLAG.get(),
       ftraceDropUntilAllCpusValid: FTRACE_DROP_UNTIL_FLAG.get(),
+      extraParsingDescriptors: descriptorBlobs,
+      forceFullSort: FORCE_FULL_SORT_FLAG.get(),
     });
   }
   engine.onResponseReceived = () => raf.scheduleFullRedraw();
@@ -170,6 +192,8 @@ async function loadTraceIntoEngine(
     traceStream = new TraceBufferStream(traceSource.buffer);
   } else if (traceSource.type === 'URL') {
     traceStream = new TraceHttpStream(traceSource.url);
+  } else if (traceSource.type === 'STREAM') {
+    traceStream = traceSource.stream;
   } else if (traceSource.type === 'HTTP_RPC') {
     traceStream = undefined;
   } else if (traceSource.type === 'MULTIPLE_FILES') {
@@ -205,25 +229,31 @@ async function loadTraceIntoEngine(
     assertTrue(engine instanceof HttpRpcEngine);
     await engine.restoreInitialTables();
   }
-  for (const p of app.extraSqlPackages) {
+
+  for (const p of await app.sqlPackages()) {
     await engine.registerSqlPackages(p);
   }
 
-  const traceDetails = await getTraceInfo(engine, traceSource);
-  const trace = TraceImpl.createInstanceForCore(app, engine, traceDetails);
+  const traceDetails = await getTraceInfo(engine, app, traceSource);
+  const trace = new TraceImpl(app, engine, traceDetails);
   app.setActiveTrace(trace);
+
+  const hasJsonTrace = traceDetails.traceTypes.includes('json');
 
   const visibleTimeSpan = await computeVisibleTime(
     traceDetails.start,
     traceDetails.end,
-    trace.traceInfo.traceType === 'json',
+    hasJsonTrace,
     engine,
   );
 
-  trace.timeline.updateVisibleTime(visibleTimeSpan);
+  const newViewport = HighPrecisionTimeSpan.fromTime(
+    visibleTimeSpan.start,
+    visibleTimeSpan.end,
+  );
+  trace.timeline.setVisibleWindow(newViewport);
 
   const cacheUuid = traceDetails.cached ? traceDetails.uuid : '';
-  Router.navigate(`#!/viewer?local_cache_key=${cacheUuid}`);
 
   // Make sure the helper views are available before we start adding tracks.
   await includeSummaryTables(trace);
@@ -238,6 +268,11 @@ async function loadTraceIntoEngine(
     updateStatus(app, `Running plugin: ${id}`);
   });
 
+  // Plugins may call trace.initialPage.suggest(...) during onTraceLoad to
+  // request that the app navigate somewhere other than /viewer.
+  const initialRoute = trace.initialPage.getWinner() ?? '/viewer';
+  Router.navigate(`#!${initialRoute}?local_cache_key=${cacheUuid}`);
+
   decideTabs(trace);
 
   updateStatus(app, `Loading minimap`);
@@ -245,10 +280,7 @@ async function loadTraceIntoEngine(
 
   // Trace Processor doesn't support the reliable range feature for JSON
   // traces.
-  if (
-    trace.traceInfo.traceType !== 'json' &&
-    ENABLE_CHROME_RELIABLE_RANGE_ANNOTATION_FLAG.get()
-  ) {
+  if (!hasJsonTrace && ENABLE_CHROME_RELIABLE_RANGE_ANNOTATION_FLAG.get()) {
     const reliableRangeStart = await computeTraceReliableRangeStart(engine);
     if (reliableRangeStart > 0) {
       trace.notes.addNote({
@@ -270,7 +302,108 @@ async function loadTraceIntoEngine(
     deserializeAppStatePhase2(serializedAppState, trace);
   }
 
+  // Execute startup commands as the final step - simulates user actions
+  // after the trace is fully loaded and any saved state has been restored.
+  // This ensures startup commands see the complete, final state of the trace.
+
+  // CRITICAL ORDER: URL commands MUST execute before settings commands!
+  // This ordering has subtle but important implications:
+  // - URL commands are trace-specific and should establish initial state
+  // - Settings commands are user preferences that should override URL defaults
+  // - Changing this order could break trace sharing and user customization
+  // DO NOT REORDER without understanding the full impact!
+  const urlCommands =
+    parseUrlCommands(app.initialRouteArgs.startupCommands) ?? [];
+  const settingsCommands = app.startupCommandsSetting.get();
+
+  // Combine URL and settings commands - runtime allowlist checking will handle filtering
+  const allStartupCommands = [...urlCommands, ...settingsCommands];
+  const enforceAllowlist = app.enforceStartupCommandAllowlistSetting.get();
+
+  if (allStartupCommands.length > 0) {
+    updateStatus(app, 'Running startup commands');
+    using _ = trace.omnibox.disablePrompts();
+
+    // Execute startup commands in trace context after everything is ready.
+    // This simulates user actions taken after trace load is complete,
+    // including any saved app state restoration. At this point:
+    // - All plugins have loaded and registered their commands
+    // - Trace data is fully accessible
+    // - UI state has been restored from any saved workspace
+    // - Commands can safely query trace data and modify UI state
+
+    // Set allowlist checking during startup if enforcement enabled
+    if (enforceAllowlist) {
+      app.commands.setExecutingStartupCommands(true);
+    }
+
+    const blocked: string[] = [];
+    const failed: Array<{id: string; error: unknown}> = [];
+    try {
+      for (const command of allStartupCommands) {
+        try {
+          // Execute through proxy to access both global and trace-specific
+          // commands.
+          await app.commands.runCommand(command.id, ...command.args);
+        } catch (error) {
+          if (error instanceof StartupCommandNotAllowedError) {
+            blocked.push(error.commandId);
+          } else {
+            failed.push({id: command.id, error});
+          }
+        }
+      }
+    } finally {
+      // Always restore default (allow all) behavior when done
+      app.commands.setExecutingStartupCommands(false);
+    }
+
+    if (blocked.length > 0 || failed.length > 0) {
+      showStartupCommandIssuesDialog(blocked, failed);
+    }
+  }
+
   return trace;
+}
+
+function showStartupCommandIssuesDialog(
+  blocked: ReadonlyArray<string>,
+  failed: ReadonlyArray<{id: string; error: unknown}>,
+) {
+  const uniqueBlocked = Array.from(new Set(blocked));
+  showModal({
+    title: 'Some startup commands did not run',
+    content: () =>
+      m(
+        '.pf-startup-command-issues',
+        uniqueBlocked.length > 0 &&
+          m(
+            'section',
+            m(
+              'p',
+              'These commands were blocked because they are not on the ',
+              "allowlist. Disable 'Enforce startup command allowlist' in ",
+              'settings to run them anyway.',
+            ),
+            m(
+              'ul',
+              uniqueBlocked.map((id) => m('li', m('code', id))),
+            ),
+          ),
+        failed.length > 0 &&
+          m(
+            'section',
+            m('p', 'These commands threw an error while executing:'),
+            m(
+              'ul',
+              failed.map(({id, error}) =>
+                m('li', m('code', id), ': ', String(error)),
+              ),
+            ),
+          ),
+      ),
+    buttons: [{text: 'Dismiss', primary: true}],
+  });
 }
 
 function decideTabs(trace: TraceImpl) {
@@ -353,8 +486,21 @@ async function computeVisibleTime(
   return new TimeSpan(visibleStart, visibleEnd);
 }
 
+// TODO(sashwinbalaji): Move session UUID generation to TraceProcessor.
+// computeGlobalUuid is a temporary measure to ensure multi-trace sessions
+// have a unique cache key. This prevents collisions where a multi-trace
+// session (e.g. a ZIP) would otherwise reuse the cache entry of its first
+// component trace if that trace was previously opened individually.
+async function computeGlobalUuid(uuids: string[]): Promise<string> {
+  if (uuids.length === 0) return '';
+  if (uuids.length === 1) return uuids[0];
+  const sortedUuids = [...uuids].sort();
+  return await sha1(sortedUuids.join(';'));
+}
+
 async function getTraceInfo(
   engine: Engine,
+  app: AppImpl,
   traceSource: TraceSource,
 ): Promise<TraceInfoImpl> {
   const traceTime = await getTraceTimeBounds(engine);
@@ -440,16 +586,42 @@ async function getTraceInfo(
       break;
   }
 
-  const traceType = await getTraceType(engine);
+  const traceTypes = await getTraceTypes(engine);
 
   const hasFtrace =
     (await engine.query(`select * from ftrace_event limit 1`)).numRows() > 0;
 
-  const uuidRes = await engine.query(`select str_value as uuid from metadata
-    where name = 'trace_uuid'`);
-  // trace_uuid can be missing from the TP tables if the trace is empty or in
-  // other similar edge cases.
-  const uuid = uuidRes.numRows() > 0 ? uuidRes.firstRow({uuid: STR}).uuid : '';
+  // Each trace in the session contributes to the global cache key. To maintain
+  // stable identifiers, we use the following priority:
+  // 1. Per-trace UUID: e.g. from a TraceUuid packet.
+  // 2. Global session UUID: ONLY used if no trace in the entire session has a
+  //    specific UUID.
+  // 3. Trace ID + Type: e.g. '1-perf'. The last-resort fallback.
+  const uuidRes = await engine.query(`
+    INCLUDE PERFETTO MODULE std.traceinfo.trace;
+    SELECT DISTINCT
+      coalesce(
+        trace_uuid,
+        iif(
+          (SELECT COUNT(trace_uuid) FROM _metadata_by_trace) = 0,
+          extract_metadata('trace_uuid'),
+          NULL
+        ),
+        trace_id || '-' || trace_type
+      ) AS uuid
+    FROM _metadata_by_trace
+  `);
+  const uuids: string[] = [];
+  for (
+    const itUuid = uuidRes.iter({uuid: STR});
+    itUuid.valid();
+    itUuid.next()
+  ) {
+    uuids.push(itUuid.uuid);
+  }
+  const uuid = await computeGlobalUuid(uuids);
+
+  updateStatus(app, 'Caching trace...');
   const cached = await cacheTrace(traceSource, uuid);
 
   const downloadable =
@@ -463,10 +635,9 @@ async function getTraceInfo(
     traceUrl,
     tzOffMin,
     unixOffset,
-    cpus: await getCpus(engine),
     importErrors: await getTraceErrors(engine),
     source: traceSource,
-    traceType,
+    traceTypes,
     hasFtrace,
     uuid,
     cached,
@@ -474,13 +645,19 @@ async function getTraceInfo(
   };
 }
 
-async function getTraceType(engine: Engine) {
-  const result = await engine.query(
-    `select str_value from metadata where name = 'trace_type'`,
-  );
+async function getTraceTypes(engine: Engine): Promise<string[]> {
+  const result = await engine.query(`
+    INCLUDE PERFETTO MODULE std.traceinfo.trace;
+    select distinct trace_type as str_value
+    from _metadata_by_trace
+  `);
 
-  if (result.numRows() === 0) return undefined;
-  return result.firstRow({str_value: STR}).str_value;
+  const traceTypes: string[] = [];
+  const it = result.iter({str_value: STR});
+  for (; it.valid(); it.next()) {
+    traceTypes.push(it.str_value);
+  }
+  return traceTypes;
 }
 
 async function getTraceTimeBounds(engine: Engine): Promise<TimeSpan> {
@@ -492,22 +669,6 @@ async function getTraceTimeBounds(engine: Engine): Promise<TimeSpan> {
     endTs: LONG,
   });
   return new TimeSpan(Time.fromRaw(bounds.startTs), Time.fromRaw(bounds.endTs));
-}
-
-// TODO(hjd): When streaming must invalidate this somehow.
-async function getCpus(engine: Engine): Promise<Cpu[]> {
-  const cpus: Cpu[] = [];
-  const queryRes = await engine.query(
-    `select ucpu, cpu, ifnull(machine_id, 0) as machine from cpu`,
-  );
-  for (
-    const it = queryRes.iter({ucpu: NUM, cpu: NUM, machine: NUM});
-    it.valid();
-    it.next()
-  ) {
-    cpus.push(new Cpu(it.ucpu, it.cpu, it.machine));
-  }
-  return cpus;
 }
 
 async function getTraceErrors(engine: Engine): Promise<number> {

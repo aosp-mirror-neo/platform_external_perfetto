@@ -20,7 +20,7 @@ Files inside the standard library have to be formatted in a very specific way, a
 - Running the file cannot generate any data. There can be only `CREATE PERFETTO {FUNCTION|TABLE|VIEW|MACRO}` statements inside.
 - The name of each standard library object needs to start with `{module_name}_` or be prefixed with an underscore(`_`) for internal objects.
   The names must only contain lower and upper case letters and underscores. When a module is included (using the `INCLUDE PERFETTO MODULE`) the internal objects should not be treated as an API.
-- Every table or view should have [a schema](/docs/analysis/perfetto-sql-syntax.md#tableview-schema).
+- Every table or view should have [a schema](/docs/analysis/perfetto-sql-syntax.md#schema).
 
 #### Documentation
 
@@ -122,13 +122,14 @@ WHERE launch_id = $launch_id AND slice_name GLOB $slice_name;
 
 Generally you do not have to worry about version skew between the UI
 and the `trace_processor` since they are built together at the same
-commit. However version skew can occur when using the `--httpd` mode
-which allows a native `trace_processor` instance to be used with the UI.
+commit. However version skew can occur when running `trace_processor`
+in HTTP RPC mode (`trace_processor server http`), which allows a
+native `trace_processor` instance to be used with the UI.
 
 A common case is when the UI is more recent than `trace_processor`
 and depends on a new table definition. With older versions of
-`trace_processor` in `--httpd` mode the UI crashes attempting to query
-a non-existant table. To avoid this we use a version number. If the
+`trace_processor` in HTTP RPC mode the UI crashes attempting to query
+a non-existent table. To avoid this we use a version number. If the
 version number `trace_processor` reports is older than the one the UI
 was built with we prompt the user to update.
 
@@ -168,7 +169,35 @@ was built with we prompt the user to update.
 6. If special handling in `trace_processor` is desired update [src/trace_processor/importers/ftrace/ftrace_parser.cc](/src/trace_processor/importers/ftrace/ftrace_parser.cc) to parse the event.
 7. Upload and land your change as normal.
 
-Here is an [example change](https://android-review.googlesource.com/c/platform/external/perfetto/+/1290645) which added the `ion/ion_stat` event.
+Here is an [example change](https://android-review.googlesource.com/c/platform/external/perfetto/+/3343525) which added a new event. Note: Perfetto's source of truth has moved to GitHub since the change was made so while the content of that change is accurate, you should send the patch via GitHub *not* on AOSP Gerrit.
+
+To test your changes, you can sideload your locally built `tracebox` binary on an Android device. See [Sideloading on Android](#sideloading) for more details.
+
+## {#sideloading} Sideloading on Android
+
+To test changes on an Android device (e.g. when adding a new ftrace event),
+you can use the `record_android_trace` script to sideload a locally built
+`tracebox` binary.
+
+1. Build `tracebox` for Android.
+   See [Getting Started](getting-started.md#building) for instructions
+   on how to configure the build for Android.
+   ```bash
+   # This assumes you have configured out/android per the instructions linked above.
+   tools/ninja -C out/android_release_arm64 tracebox
+   ```
+
+2. Use `record_android_trace` to sideload and record a trace:
+   ```bash
+   tools/record_android_trace \
+     --sideload-path out/android_release_arm64/tracebox \
+     -o trace.pftrace \
+     -t 10s \
+     -b 32mb \
+     sched/sched_switch
+   ```
+   The `--sideload-path` argument tells the script to push the locally built
+   `tracebox` binary to the device and use it for recording.
 
 ## Statsd
 

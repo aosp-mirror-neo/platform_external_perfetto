@@ -12,9 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import './settings_shell.scss';
 import m from 'mithril';
-import {HTMLAttrs} from './common';
-import {assertExists} from '../base/logging';
+import {classForIntent, type HTMLAttrs, type Intent} from './common';
+import {assertExists} from '../base/assert';
+import {Card} from './card';
+import {classNames} from '../base/classnames';
+import {Anchor} from './anchor';
+import {childrenValid} from '../base/mithril_utils';
 
 export interface SettingsShellAttrs extends HTMLAttrs {
   readonly title: string;
@@ -71,5 +76,80 @@ export class SettingsShell implements m.ClassComponent<SettingsShellAttrs> {
 
   onremove() {
     this.observer?.disconnect();
+  }
+}
+
+export interface SettingsCardAttrs extends HTMLAttrs {
+  readonly id?: string;
+  readonly title: string;
+  readonly controls: m.Children;
+  readonly focused?: boolean;
+  readonly description?: m.Children;
+  readonly accent?: Intent;
+  readonly linkHref?: string;
+}
+
+export class SettingsCard implements m.ClassComponent<SettingsCardAttrs> {
+  private wasFocused = false;
+
+  oncreate(vnode: m.VnodeDOM<SettingsCardAttrs>) {
+    this.wasFocused = vnode.attrs.focused ?? false;
+    if (vnode.attrs.focused) {
+      vnode.dom.scrollIntoView({behavior: 'smooth', block: 'center'});
+    }
+  }
+
+  onupdate(vnode: m.VnodeDOM<SettingsCardAttrs>) {
+    const focused = vnode.attrs.focused ?? false;
+    if (focused && !this.wasFocused) {
+      vnode.dom.scrollIntoView({behavior: 'smooth', block: 'center'});
+    }
+    this.wasFocused = focused;
+  }
+
+  view(vnode: m.Vnode<SettingsCardAttrs>) {
+    const {
+      className,
+      id,
+      title,
+      controls,
+      focused,
+      description,
+      accent,
+      linkHref,
+      ...rest
+    } = vnode.attrs;
+    return m(
+      Card,
+      {
+        ...rest,
+        id,
+        className: classNames(
+          'pf-settings-card',
+          accent !== undefined && classForIntent(accent),
+          focused && 'pf-settings-card--focused',
+          className,
+        ),
+      },
+      [
+        m(
+          '.pf-settings-card__details',
+          m(
+            '.pf-settings-card__title',
+            title,
+            m(Anchor, {
+              href: linkHref,
+              className: 'pf-settings-card__link',
+              icon: 'link',
+              title: 'Link to this flag',
+            }),
+          ),
+          id && m('.pf-settings-card__id', id),
+          childrenValid(description) &&
+            m('.pf-settings-card__description', description),
+        ),
+        controls,
+      ],
+    );
   }
 }

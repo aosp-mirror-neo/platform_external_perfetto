@@ -13,13 +13,10 @@
 -- See the License for the specific language governing permissions and
 -- limitations under the License.
 
+INCLUDE PERFETTO MODULE android.cujs.base;
 INCLUDE PERFETTO MODULE android.startup.startups;
 INCLUDE PERFETTO MODULE wattson.estimates;
 INCLUDE PERFETTO MODULE wattson.tasks.task_slices;
-
--- Create the base table (`android_jank_cuj`) containing all completed CUJs
--- found in the trace.
-SELECT RUN_METRIC('android/jank/cujs.sql');
 
 DROP VIEW IF EXISTS _atrace_apps_window;
 CREATE PERFETTO VIEW _atrace_apps_window AS
@@ -38,8 +35,9 @@ SELECT RUN_METRIC(
 DROP VIEW IF EXISTS wattson_atrace_apps_threads_output;
 CREATE PERFETTO VIEW wattson_atrace_apps_threads_output AS
 SELECT AndroidWattsonTasksAttributionMetric(
-  'metric_version', 5,
-  'power_model_version', 1,
+  'metric_version', metric_version,
+  'power_model_version', power_model_version,
+  'is_crude_estimate', is_crude_estimate,
   'period_info', (
     SELECT RepeatedField(
       AndroidWattsonTaskPeriodInfo(
@@ -51,4 +49,5 @@ SELECT AndroidWattsonTasksAttributionMetric(
     FROM _wattson_per_task AS task
     JOIN android_jank_cuj AS cuj ON cuj.cuj_id = task.period_id
   )
-);
+)
+FROM _wattson_tasks_metric_metadata;

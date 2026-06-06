@@ -13,17 +13,20 @@
 // limitations under the License.
 
 import m from 'mithril';
-import {ErrorDetails} from '../base/logging';
+import type {ErrorDetails} from '../base/logging';
 import {GcsUploader} from '../base/gcs_uploader';
 import {raf} from '../core/raf_scheduler';
+import {VITE_RELOAD_CANCEL_MSG} from '../core/vite_live_reload';
 import {VERSION} from '../gen/perfetto_version';
 import {getCurrentModalKey, showModal} from '../widgets/modal';
-import {globals} from './globals';
 import {AppImpl} from '../core/app_impl';
 import {Router} from '../core/router';
 import {Button, ButtonVariant} from '../widgets/button';
 import {Intent} from '../widgets/common';
 import {Checkbox} from '../widgets/checkbox';
+import {Anchor} from '../widgets/anchor';
+import {Icons} from '../base/semantic_icons';
+import {mapStackTraceWithMinifiedSourceMap} from '../base/source_map_utils';
 
 const MODAL_KEY = 'crash_modal';
 
@@ -33,6 +36,10 @@ let timeLastReport = 0;
 
 export function maybeShowErrorDialog(err: ErrorDetails) {
   const now = performance.now();
+
+  // Sentinel thrown by live_reload.ts to cancel Vite's automatic page reload
+  // in favour of our debounced confirm prompt. Not a real error.
+  if (err.message.includes(VITE_RELOAD_CANCEL_MSG)) return;
 
   // Here we rely on the exception message from onCannotGrowMemory function
   if (
@@ -55,6 +62,12 @@ export function maybeShowErrorDialog(err: ErrorDetails) {
     return;
   }
 
+  if (err.message.includes('ABT: Got no attachments from extension')) {
+    showABTError();
+    timeLastReport = now;
+    return;
+  }
+
   if (
     err.message.includes('A transfer error has occurred') ||
     err.message.includes('The device was disconnected') ||
@@ -67,6 +80,11 @@ export function maybeShowErrorDialog(err: ErrorDetails) {
 
   if (err.message.includes('(ERR:fmt)')) {
     showUnknownFileError();
+    return;
+  }
+
+  if (err.message.includes('(ERR:tp-parse)')) {
+    showTraceParseError(err.message);
     return;
   }
 
@@ -98,6 +116,8 @@ export function maybeShowErrorDialog(err: ErrorDetails) {
   if (getCurrentModalKey() === MODAL_KEY) {
     return;
   }
+
+  err.stack = mapStackTraceWithMinifiedSourceMap(err.stack);
 
   showModal({
     key: MODAL_KEY,
@@ -138,7 +158,7 @@ class ErrorDialogComponent implements m.ClassComponent<ErrorDetails> {
     }
 
     // If the user is not a googler, don't even offer the option to upload it.
-    if (!globals.isInternalUser) return;
+    if (!AppImpl.instance.isInternalUser) return;
 
     if (traceSource.type === 'FILE') {
       this.traceState = 'NOT_UPLOADED';
@@ -307,7 +327,7 @@ function showOutOfMemoryDialog() {
       m('.pf-modal-bash', tpCmd),
       m('br'),
       m('span', 'For details see '),
-      m('a', {href: url, target: '_blank'}, url),
+      m(Anchor, {href: url, target: '_blank', icon: Icons.ExternalLink}, url),
     ),
   });
 }
@@ -330,6 +350,30 @@ function showUnknownFileError() {
         m('li', 'Android systrace'),
         m('li', 'Fuchsia trace'),
         m('li', 'Ninja build log'),
+        m('li', 'pprof'),
+      ),
+    ),
+  });
+}
+
+function showTraceParseError(msg: string) {
+  showModal({
+    title: 'Trace file corrupt',
+    content: m(
+      'div',
+      m('p', msg),
+      m(
+        'p',
+        'If you think this is a genuine Perfetto bug please file a bug ',
+        'attaching the trace on ',
+        m(
+          Anchor,
+          {href: 'https://github.com/google/perfetto/issues'},
+          'GitHub',
+        ),
+        ' (Googlers: use ',
+        m(Anchor, {href: 'http://go/perfetto-bug'}, 'go/perfetto-bug'),
+        ')',
       ),
     ),
   });
@@ -342,14 +386,47 @@ function showWebUSBError() {
       'div',
       m(
         'span',
-        `Is adb already running on the host? Run this command and
-      try again.`,
+        `Cannot access the USB interface for ADB. This can happen when:`,
       ),
       m('br'),
+      m('br'),
+      m(
+        'ul',
+        m('li', 'Another tool is already using ADB (e.g., chrome://inspect)'),
+        m('li', 'ADB server is running on the host machine'),
+        m('li', 'Another profiling tool has exclusive access to the device'),
+      ),
+      m('br'),
+      m('span', 'Try the following solutions:'),
+      m('br'),
+      m('br'),
+      m(
+        'ol',
+        m('li', 'Close chrome://inspect or other debugging tools'),
+        m('li', 'Run the command below to kill the ADB server:'),
+      ),
       m('.pf-modal-bash', '> adb kill-server'),
       m('br'),
-      m('span', 'For details see '),
-      m('a', {href: 'http://b/159048331', target: '_blank'}, 'b/159048331'),
+      m('span', '3. Disconnect and reconnect your device'),
+      m('br'),
+      m('br'),
+      m(
+        'span',
+        'Note: Perfetto and chrome://inspect cannot be used simultaneously as they both require exclusive access to the USB ADB interface.',
+      ),
+    ),
+  });
+}
+
+function showABTError() {
+  showModal({
+    title: 'An ABT error occurred',
+    content: m(
+      'div',
+      m(
+        'span',
+        `The Android Bug Tool (ABT) Chrome extension did not pass a valid file.`,
+      ),
     ),
   });
 }

@@ -16,9 +16,6 @@
 
 #include "perfetto/ext/trace_processor/export_json.h"
 
-#include <json/config.h>
-#include <json/reader.h>
-#include <json/value.h>
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -31,6 +28,7 @@
 #include <vector>
 
 #include "perfetto/base/status.h"
+#include "perfetto/ext/base/status_or.h"
 #include "perfetto/ext/base/string_utils.h"
 #include "perfetto/ext/base/string_view.h"
 #include "perfetto/ext/base/temp_file.h"
@@ -38,10 +36,13 @@
 #include "src/trace_processor/importers/common/args_tracker.h"
 #include "src/trace_processor/importers/common/cpu_tracker.h"
 #include "src/trace_processor/importers/common/event_tracker.h"
+#include "src/trace_processor/importers/common/global_metadata_tracker.h"
+#include "src/trace_processor/importers/common/global_stats_tracker.h"
 #include "src/trace_processor/importers/common/machine_tracker.h"
 #include "src/trace_processor/importers/common/metadata_tracker.h"
 #include "src/trace_processor/importers/common/process_track_translation_table.h"
 #include "src/trace_processor/importers/common/process_tracker.h"
+#include "src/trace_processor/importers/common/stats_tracker.h"
 #include "src/trace_processor/importers/common/track_tracker.h"
 #include "src/trace_processor/importers/common/tracks.h"
 #include "src/trace_processor/importers/common/tracks_common.h"
@@ -53,6 +54,7 @@
 #include "src/trace_processor/tables/metadata_tables_py.h"
 #include "src/trace_processor/types/trace_processor_context.h"
 #include "src/trace_processor/types/variadic.h"
+#include "src/trace_processor/util/json_value.h"
 #include "test/gtest_and_gmock.h"
 
 namespace perfetto::trace_processor::json {
@@ -87,18 +89,28 @@ class ExportJsonTest : public ::testing::Test {
  public:
   ExportJsonTest() {
     context_.storage.reset(new TraceStorage());
+    context_.global_stats_tracker =
+        std::make_unique<GlobalStatsTracker>(context_.storage.get());
+    context_.machine_tracker.reset(
+        new MachineTracker(&context_, kDefaultMachineId));
+    context_.trace_state =
+        TraceProcessorContextPtr<TraceProcessorContext::TraceState>::MakeRoot(
+            TraceProcessorContext::TraceState{TraceId(0)});
+    context_.stats_tracker = std::make_unique<StatsTracker>(&context_);
     context_.global_args_tracker.reset(
         new GlobalArgsTracker(context_.storage.get()));
     context_.event_tracker.reset(new EventTracker(&context_));
     context_.track_tracker.reset(new TrackTracker(&context_));
-    context_.machine_tracker.reset(new MachineTracker(&context_, 0));
     context_.cpu_tracker.reset(new CpuTracker(&context_));
-    context_.metadata_tracker.reset(
-        new MetadataTracker(context_.storage.get()));
+    context_.global_metadata_tracker.reset(
+        new GlobalMetadataTracker(context_.storage.get()));
+    context_.metadata_tracker.reset(new MetadataTracker(&context_));
     context_.process_tracker.reset(new ProcessTracker(&context_));
     context_.process_track_translation_table.reset(
         new ProcessTrackTranslationTable(context_.storage.get()));
     context_.track_compressor.reset(new TrackCompressor(&context_));
+    context_.track_group_idx_state =
+        std::make_unique<TrackCompressorGroupIdxState>();
   }
 
   std::string ToJson(ArgumentFilterPredicate argument_filter = nullptr,
@@ -112,14 +124,10 @@ class ExportJsonTest : public ::testing::Test {
     return writer.TakeStr();
   }
 
-  static Json::Value ToJsonValue(const std::string& json) {
-    Json::CharReaderBuilder b;
-    auto reader = std::unique_ptr<Json::CharReader>(b.newCharReader());
-    Json::Value result;
-    EXPECT_TRUE(reader->parse(json.data(), json.data() + json.length(), &result,
-                              nullptr))
-        << json;
-    return result;
+  static Dom ToJsonValue(const std::string& json) {
+    base::StatusOr<Dom> result = Parse(json);
+    EXPECT_TRUE(result.ok()) << json;
+    return std::move(*result);
   }
 
  protected:
@@ -133,7 +141,7 @@ TEST_F(ExportJsonTest, EmptyStorage) {
 
   EXPECT_TRUE(status.ok());
 
-  Json::Value result = ToJsonValue(ReadFile(output));
+  Dom result = ToJsonValue(ReadFile(output));
   EXPECT_EQ(result["traceEvents"].size(), 0u);
 }
 
@@ -155,7 +163,7 @@ TEST_F(ExportJsonTest, StorageWithOneSlice) {
   StringId name_id = context_.storage->InternString(base::StringView(kName));
   // The thread_slice table is a sub table of slice.
   context_.storage->mutable_slice_table()->Insert(
-      {kTimestamp, kDuration, track, cat_id, name_id, 0, 0, 0, SliceId(0u),
+      {kTimestamp, kDuration, track, cat_id, name_id, 0, SliceId(0u),
        std::nullopt, kThreadTimestamp, kThreadDuration, kThreadInstructionCount,
        kThreadInstructionDelta});
 
@@ -165,22 +173,22 @@ TEST_F(ExportJsonTest, StorageWithOneSlice) {
 
   EXPECT_TRUE(status.ok());
 
-  Json::Value result = ToJsonValue(ReadFile(output));
+  Dom result = ToJsonValue(ReadFile(output));
   EXPECT_EQ(result["traceEvents"].size(), 1u);
 
-  Json::Value event = result["traceEvents"][0];
-  EXPECT_EQ(event["ph"].asString(), "X");
-  EXPECT_EQ(event["ts"].asInt64(), kTimestamp / 1000);
-  EXPECT_EQ(event["dur"].asInt64(), kDuration / 1000);
-  EXPECT_EQ(event["tts"].asInt64(), kThreadTimestamp / 1000);
-  EXPECT_EQ(event["tdur"].asInt64(), kThreadDuration / 1000);
-  EXPECT_EQ(event["ticount"].asInt64(), kThreadInstructionCount);
-  EXPECT_EQ(event["tidelta"].asInt64(), kThreadInstructionDelta);
-  EXPECT_EQ(event["tid"].asInt(), static_cast<int>(kThreadID));
-  EXPECT_EQ(event["cat"].asString(), kCategory);
-  EXPECT_EQ(event["name"].asString(), kName);
-  EXPECT_TRUE(event["args"].isObject());
-  EXPECT_EQ(event["args"].size(), 0u) << event["args"].toStyledString();
+  const auto& event = result["traceEvents"][0];
+  EXPECT_EQ(event["ph"].AsString(), "X");
+  EXPECT_EQ(event["ts"].AsInt64(), kTimestamp / 1000);
+  EXPECT_EQ(event["dur"].AsInt64(), kDuration / 1000);
+  EXPECT_EQ(event["tts"].AsInt64(), kThreadTimestamp / 1000);
+  EXPECT_EQ(event["tdur"].AsInt64(), kThreadDuration / 1000);
+  EXPECT_EQ(event["ticount"].AsInt64(), kThreadInstructionCount);
+  EXPECT_EQ(event["tidelta"].AsInt64(), kThreadInstructionDelta);
+  EXPECT_EQ(event["tid"].AsInt(), static_cast<int>(kThreadID));
+  EXPECT_EQ(event["cat"].AsString(), kCategory);
+  EXPECT_EQ(event["name"].AsString(), kName);
+  EXPECT_TRUE(event["args"].IsObject());
+  EXPECT_EQ(event["args"].size(), 0u) << Serialize(event["args"]);
 }
 
 TEST_F(ExportJsonTest, StorageWithOneUnfinishedSlice) {
@@ -200,7 +208,7 @@ TEST_F(ExportJsonTest, StorageWithOneUnfinishedSlice) {
   StringId cat_id = context_.storage->InternString(base::StringView(kCategory));
   StringId name_id = context_.storage->InternString(base::StringView(kName));
   context_.storage->mutable_slice_table()->Insert(
-      {kTimestamp, kDuration, track, cat_id, name_id, 0, 0, 0, SliceId(0u),
+      {kTimestamp, kDuration, track, cat_id, name_id, 0, SliceId(0u),
        std::nullopt, kThreadTimestamp, kThreadDuration, kThreadInstructionCount,
        kThreadInstructionDelta});
 
@@ -210,21 +218,21 @@ TEST_F(ExportJsonTest, StorageWithOneUnfinishedSlice) {
 
   EXPECT_TRUE(status.ok());
 
-  Json::Value result = ToJsonValue(ReadFile(output));
+  Dom result = ToJsonValue(ReadFile(output));
   EXPECT_EQ(result["traceEvents"].size(), 1u);
 
-  Json::Value event = result["traceEvents"][0];
-  EXPECT_EQ(event["ph"].asString(), "B");
-  EXPECT_EQ(event["ts"].asInt64(), kTimestamp / 1000);
-  EXPECT_FALSE(event.isMember("dur"));
-  EXPECT_EQ(event["tts"].asInt64(), kThreadTimestamp / 1000);
-  EXPECT_FALSE(event.isMember("tdur"));
-  EXPECT_EQ(event["ticount"].asInt64(), kThreadInstructionCount);
-  EXPECT_FALSE(event.isMember("tidelta"));
-  EXPECT_EQ(event["tid"].asInt(), static_cast<int>(kThreadID));
-  EXPECT_EQ(event["cat"].asString(), kCategory);
-  EXPECT_EQ(event["name"].asString(), kName);
-  EXPECT_TRUE(event["args"].isObject());
+  const auto& event = result["traceEvents"][0];
+  EXPECT_EQ(event["ph"].AsString(), "B");
+  EXPECT_EQ(event["ts"].AsInt64(), kTimestamp / 1000);
+  EXPECT_FALSE(event.HasMember("dur"));
+  EXPECT_EQ(event["tts"].AsInt64(), kThreadTimestamp / 1000);
+  EXPECT_FALSE(event.HasMember("tdur"));
+  EXPECT_EQ(event["ticount"].AsInt64(), kThreadInstructionCount);
+  EXPECT_FALSE(event.HasMember("tidelta"));
+  EXPECT_EQ(event["tid"].AsInt(), static_cast<int>(kThreadID));
+  EXPECT_EQ(event["cat"].AsString(), kCategory);
+  EXPECT_EQ(event["name"].AsString(), kName);
+  EXPECT_TRUE(event["args"].IsObject());
   EXPECT_EQ(event["args"].size(), 0u);
 }
 
@@ -242,14 +250,14 @@ TEST_F(ExportJsonTest, StorageWithThreadName) {
 
   EXPECT_TRUE(status.ok());
 
-  Json::Value result = ToJsonValue(ReadFile(output));
+  Dom result = ToJsonValue(ReadFile(output));
   EXPECT_EQ(result["traceEvents"].size(), 1u);
 
-  Json::Value event = result["traceEvents"][0];
-  EXPECT_EQ(event["ph"].asString(), "M");
-  EXPECT_EQ(event["tid"].asInt(), static_cast<int>(kThreadID));
-  EXPECT_EQ(event["name"].asString(), "thread_name");
-  EXPECT_EQ(event["args"]["name"].asString(), kName);
+  const auto& event = result["traceEvents"][0];
+  EXPECT_EQ(event["ph"].AsString(), "M");
+  EXPECT_EQ(event["tid"].AsInt(), static_cast<int>(kThreadID));
+  EXPECT_EQ(event["name"].AsString(), "thread_name");
+  EXPECT_EQ(event["args"]["name"].AsString(), kName);
 }
 
 TEST_F(ExportJsonTest, SystemEventsIgnored) {
@@ -263,7 +271,7 @@ TEST_F(ExportJsonTest, SystemEventsIgnored) {
   StringId cat_id = kNullStringId;
   StringId name_id = context_.storage->InternString("name");
   context_.storage->mutable_slice_table()->Insert(
-      {0, 0, track, cat_id, name_id, 0, 0, 0});
+      {0, 0, track, cat_id, name_id, 0});
 
   base::TempFile temp_file = base::TempFile::Create();
   FILE* output = fopen(temp_file.path().c_str(), "w+e");
@@ -271,7 +279,7 @@ TEST_F(ExportJsonTest, SystemEventsIgnored) {
 
   EXPECT_TRUE(status.ok());
 
-  Json::Value result = ToJsonValue(ReadFile(output));
+  Dom result = ToJsonValue(ReadFile(output));
   EXPECT_EQ(result["traceEvents"].size(), 0u);
 }
 
@@ -346,38 +354,38 @@ TEST_F(ExportJsonTest, StorageWithMetadata) {
 
   EXPECT_TRUE(status.ok());
 
-  Json::Value result = ToJsonValue(ReadFile(output));
+  Dom result = ToJsonValue(ReadFile(output));
 
-  EXPECT_TRUE(result.isMember("metadata"));
-  EXPECT_TRUE(result["metadata"].isMember("telemetry"));
-  Json::Value telemetry_metadata = result["metadata"]["telemetry"];
+  EXPECT_TRUE(result.HasMember("metadata"));
+  EXPECT_TRUE(result["metadata"].HasMember("telemetry"));
+  const auto& telemetry_metadata = result["metadata"]["telemetry"];
 
   EXPECT_EQ(telemetry_metadata["benchmarkDescriptions"].size(), 1u);
-  EXPECT_EQ(telemetry_metadata["benchmarkDescriptions"][0].asString(),
+  EXPECT_EQ(telemetry_metadata["benchmarkDescriptions"][0].AsString(),
             kDescription);
 
   EXPECT_EQ(telemetry_metadata["benchmarks"].size(), 1u);
-  EXPECT_EQ(telemetry_metadata["benchmarks"][0].asString(), kBenchmarkName);
+  EXPECT_EQ(telemetry_metadata["benchmarks"][0].AsString(), kBenchmarkName);
 
   EXPECT_EQ(telemetry_metadata["stories"].size(), 1u);
-  EXPECT_EQ(telemetry_metadata["stories"][0].asString(), kStoryName);
+  EXPECT_EQ(telemetry_metadata["stories"][0].AsString(), kStoryName);
 
   EXPECT_EQ(telemetry_metadata["storyTags"].size(), 2u);
-  EXPECT_EQ(telemetry_metadata["storyTags"][0].asString(), kStoryTag1);
-  EXPECT_EQ(telemetry_metadata["storyTags"][1].asString(), kStoryTag2);
+  EXPECT_EQ(telemetry_metadata["storyTags"][0].AsString(), kStoryTag1);
+  EXPECT_EQ(telemetry_metadata["storyTags"][1].AsString(), kStoryTag2);
 
-  EXPECT_DOUBLE_EQ(telemetry_metadata["benchmarkStart"].asInt(),
+  EXPECT_DOUBLE_EQ(telemetry_metadata["benchmarkStart"].AsInt(),
                    kBenchmarkStart / 1000.0);
 
-  EXPECT_DOUBLE_EQ(telemetry_metadata["traceStart"].asInt(),
+  EXPECT_DOUBLE_EQ(telemetry_metadata["traceStart"].AsInt(),
                    kStoryStart / 1000.0);
 
   EXPECT_EQ(telemetry_metadata["hadFailures"].size(), 1u);
-  EXPECT_EQ(telemetry_metadata["hadFailures"][0].asBool(), kHadFailures);
+  EXPECT_EQ(telemetry_metadata["hadFailures"][0].AsBool(), kHadFailures);
 
-  EXPECT_FALSE(result["metadata"].isMember(kDynamicKey));
+  EXPECT_FALSE(result["metadata"].HasMember(kDynamicKey));
 
-  EXPECT_EQ(result["metadata"]["trace-config"].asString(), kTraceConfig);
+  EXPECT_EQ(result["metadata"]["trace-config"].AsString(), kTraceConfig);
 }
 
 TEST_F(ExportJsonTest, StorageWithStats) {
@@ -386,31 +394,90 @@ TEST_F(ExportJsonTest, StorageWithStats) {
   int64_t kBufferSize1 = 2000;
   int64_t kFtraceBegin = 3000;
 
-  context_.storage->SetStats(stats::traced_producers_connected, kProducers);
-  context_.storage->SetIndexedStats(stats::traced_buf_buffer_size, 0,
-                                    kBufferSize0);
-  context_.storage->SetIndexedStats(stats::traced_buf_buffer_size, 1,
-                                    kBufferSize1);
-  context_.storage->SetIndexedStats(stats::ftrace_cpu_bytes_begin, 0,
-                                    kFtraceBegin);
+  // The fixture has machine_tracker (kDefaultMachineId) and trace_state
+  // (TraceId(0)) wired up, so going through the per-context tracker
+  // exercises the natural path: stats land under the (machine, trace) the
+  // fixture represents.
+  context_.stats_tracker->SetStats(stats::traced_producers_connected,
+                                   kProducers);
+  context_.stats_tracker->SetIndexedStats(stats::traced_buf_buffer_size, 0,
+                                          kBufferSize0);
+  context_.stats_tracker->SetIndexedStats(stats::traced_buf_buffer_size, 1,
+                                          kBufferSize1);
+  context_.stats_tracker->SetIndexedStats(stats::ftrace_cpu_bytes_begin, 0,
+                                          kFtraceBegin);
 
   base::TempFile temp_file = base::TempFile::Create();
   FILE* output = fopen(temp_file.path().c_str(), "w+e");
   base::Status status = ExportJson(context_.storage.get(), output);
   EXPECT_TRUE(status.ok());
 
-  Json::Value result = ToJsonValue(ReadFile(output));
+  Dom result = ToJsonValue(ReadFile(output));
 
-  EXPECT_TRUE(result.isMember("metadata"));
-  EXPECT_TRUE(result["metadata"].isMember("trace_processor_stats"));
-  Json::Value stats = result["metadata"]["trace_processor_stats"];
+  EXPECT_TRUE(result.HasMember("metadata"));
+  EXPECT_TRUE(result["metadata"].HasMember("trace_processor_stats"));
+  const auto& stats = result["metadata"]["trace_processor_stats"];
 
-  EXPECT_EQ(stats["traced_producers_connected"].asInt(), kProducers);
+  EXPECT_EQ(stats["traced_producers_connected"].AsInt(), kProducers);
   EXPECT_EQ(stats["traced_buf"].size(), 2u);
-  EXPECT_EQ(stats["traced_buf"][0]["buffer_size"].asInt(), kBufferSize0);
-  EXPECT_EQ(stats["traced_buf"][1]["buffer_size"].asInt(), kBufferSize1);
+  EXPECT_EQ(stats["traced_buf"][0]["buffer_size"].AsInt(), kBufferSize0);
+  EXPECT_EQ(stats["traced_buf"][1]["buffer_size"].AsInt(), kBufferSize1);
   EXPECT_EQ(stats["ftrace_cpu_bytes_begin"].size(), 1u);
-  EXPECT_EQ(stats["ftrace_cpu_bytes_begin"][0].asInt(), kFtraceBegin);
+  EXPECT_EQ(stats["ftrace_cpu_bytes_begin"][0].AsInt(), kFtraceBegin);
+}
+
+TEST_F(ExportJsonTest, StorageWithStatsFromGzipWrappedProto) {
+  // Simulate the layout produced when a proto trace is wrapped in a gzip
+  // container (which is the on-the-wire shape of Chrome/Edge traces):
+  // trace_file row 0 is the gzip wrapper, row 1 is the inner proto. Stats
+  // from the proto importer land under TraceId(1); they must still be
+  // exported.
+  context_.storage->mutable_trace_file_table()->Insert(
+      {/*parent_id=*/std::nullopt, /*name=*/std::nullopt, /*size=*/0,
+       context_.storage->InternString("gzip"),
+       /*processing_order=*/std::nullopt, /*is_container=*/1});
+  auto inner_id =
+      context_.storage->mutable_trace_file_table()
+          ->Insert({/*parent_id=*/std::nullopt, /*name=*/std::nullopt,
+                    /*size=*/0, context_.storage->InternString("proto"),
+                    /*processing_order=*/std::nullopt, /*is_container=*/0})
+          .id;
+
+  const int64_t kProducers = 7;
+  context_.global_stats_tracker->SetStats(
+      MachineId(kDefaultMachineId), inner_id, stats::traced_producers_connected,
+      kProducers);
+
+  base::TempFile temp_file = base::TempFile::Create();
+  FILE* output = fopen(temp_file.path().c_str(), "w+e");
+  base::Status status = ExportJson(context_.storage.get(), output);
+  EXPECT_TRUE(status.ok()) << status.message();
+
+  Dom result = ToJsonValue(ReadFile(output));
+  ASSERT_TRUE(result["metadata"]["trace_processor_stats"].HasMember(
+      "traced_producers_connected"));
+  EXPECT_EQ(
+      result["metadata"]["trace_processor_stats"]["traced_producers_connected"]
+          .AsInt(),
+      kProducers);
+}
+
+TEST_F(ExportJsonTest, StorageWithStatsFromMultipleNonContainerTracesFails) {
+  // Two genuine (non-container) trace files cannot be merged into one JSON
+  // stats block — export must reject rather than silently pick one.
+  context_.storage->mutable_trace_file_table()->Insert(
+      {/*parent_id=*/std::nullopt, /*name=*/std::nullopt, /*size=*/0,
+       context_.storage->InternString("proto"),
+       /*processing_order=*/std::nullopt, /*is_container=*/0});
+  context_.storage->mutable_trace_file_table()->Insert(
+      {/*parent_id=*/std::nullopt, /*name=*/std::nullopt, /*size=*/0,
+       context_.storage->InternString("proto"),
+       /*processing_order=*/std::nullopt, /*is_container=*/0});
+
+  base::TempFile temp_file = base::TempFile::Create();
+  FILE* output = fopen(temp_file.path().c_str(), "w+e");
+  base::Status status = ExportJson(context_.storage.get(), output);
+  EXPECT_FALSE(status.ok());
 }
 
 TEST_F(ExportJsonTest, StorageWithChromeMetadata) {
@@ -442,13 +509,13 @@ TEST_F(ExportJsonTest, StorageWithChromeMetadata) {
   base::Status status = ExportJson(storage, output);
   EXPECT_TRUE(status.ok());
 
-  Json::Value result = ToJsonValue(ReadFile(output));
+  Dom result = ToJsonValue(ReadFile(output));
 
-  EXPECT_TRUE(result.isMember("metadata"));
-  Json::Value metadata = result["metadata"];
+  EXPECT_TRUE(result.HasMember("metadata"));
+  const auto& metadata = result["metadata"];
 
-  EXPECT_EQ(metadata[kName1].asString(), kValue1);
-  EXPECT_EQ(metadata[kName2].asInt(), kValue2);
+  EXPECT_EQ(metadata[kName1].AsString(), kValue1);
+  EXPECT_EQ(metadata[kName2].AsInt(), kValue2);
 }
 
 TEST_F(ExportJsonTest, StorageWithArgs) {
@@ -462,7 +529,7 @@ TEST_F(ExportJsonTest, StorageWithArgs) {
   StringId cat_id = context_.storage->InternString(base::StringView(kCategory));
   StringId name_id = context_.storage->InternString(base::StringView(kName));
   context_.storage->mutable_slice_table()->Insert(
-      {0, 0, track, cat_id, name_id, 0, 0, 0});
+      {0, 0, track, cat_id, name_id, 0});
 
   StringId arg_key_id = context_.storage->InternString(
       base::StringView("task.posted_from.file_name"));
@@ -482,13 +549,13 @@ TEST_F(ExportJsonTest, StorageWithArgs) {
 
   EXPECT_TRUE(status.ok());
 
-  Json::Value result = ToJsonValue(ReadFile(output));
+  Dom result = ToJsonValue(ReadFile(output));
   EXPECT_EQ(result["traceEvents"].size(), 1u);
 
-  Json::Value event = result["traceEvents"][0];
-  EXPECT_EQ(event["cat"].asString(), kCategory);
-  EXPECT_EQ(event["name"].asString(), kName);
-  EXPECT_EQ(event["args"]["src"].asString(), kSrc);
+  const auto& event = result["traceEvents"][0];
+  EXPECT_EQ(event["cat"].AsString(), kCategory);
+  EXPECT_EQ(event["name"].AsString(), kName);
+  EXPECT_EQ(event["args"]["src"].AsString(), kSrc);
 }
 
 TEST_F(ExportJsonTest, StorageWithSliceAndFlowEventArgs) {
@@ -503,10 +570,10 @@ TEST_F(ExportJsonTest, StorageWithSliceAndFlowEventArgs) {
   StringId cat_id = storage->InternString(base::StringView(kCategory));
   StringId name_id = storage->InternString(base::StringView(kName));
   SliceId id1 = storage->mutable_slice_table()
-                    ->Insert({0, 0, track, cat_id, name_id, 0, 0, 0})
+                    ->Insert({0, 0, track, cat_id, name_id, 0})
                     .id;
   SliceId id2 = storage->mutable_slice_table()
-                    ->Insert({100, 0, track, cat_id, name_id, 0, 0, 0})
+                    ->Insert({100, 0, track, cat_id, name_id, 0})
                     .id;
 
   storage->mutable_flow_table()->Insert({id1, id2, 0});
@@ -517,31 +584,31 @@ TEST_F(ExportJsonTest, StorageWithSliceAndFlowEventArgs) {
 
   EXPECT_TRUE(status.ok());
 
-  Json::Value result = ToJsonValue(ReadFile(output));
+  Dom result = ToJsonValue(ReadFile(output));
   EXPECT_EQ(result["traceEvents"].size(), 4u);
 
-  Json::Value slice_out = result["traceEvents"][0];
-  Json::Value slice_in = result["traceEvents"][1];
-  Json::Value flow_out = result["traceEvents"][2];
-  Json::Value flow_in = result["traceEvents"][3];
+  const auto& slice_out = result["traceEvents"][0];
+  const auto& slice_in = result["traceEvents"][1];
+  const auto& flow_out = result["traceEvents"][2];
+  const auto& flow_in = result["traceEvents"][3];
 
-  EXPECT_EQ(flow_out["cat"].asString(), kCategory);
-  EXPECT_EQ(flow_out["name"].asString(), kName);
-  EXPECT_EQ(flow_out["ph"].asString(), "s");
-  EXPECT_EQ(flow_out["tid"].asString(), slice_out["tid"].asString());
-  EXPECT_EQ(flow_out["pid"].asString(), slice_out["pid"].asString());
+  EXPECT_EQ(flow_out["cat"].AsString(), kCategory);
+  EXPECT_EQ(flow_out["name"].AsString(), kName);
+  EXPECT_EQ(flow_out["ph"].AsString(), "s");
+  EXPECT_EQ(flow_out["tid"].AsString(), slice_out["tid"].AsString());
+  EXPECT_EQ(flow_out["pid"].AsString(), slice_out["pid"].AsString());
 
-  EXPECT_EQ(flow_in["cat"].asString(), kCategory);
-  EXPECT_EQ(flow_in["name"].asString(), kName);
-  EXPECT_EQ(flow_in["ph"].asString(), "f");
-  EXPECT_EQ(flow_in["bp"].asString(), "e");
-  EXPECT_EQ(flow_in["tid"].asString(), slice_in["tid"].asString());
-  EXPECT_EQ(flow_in["pid"].asString(), slice_in["pid"].asString());
+  EXPECT_EQ(flow_in["cat"].AsString(), kCategory);
+  EXPECT_EQ(flow_in["name"].AsString(), kName);
+  EXPECT_EQ(flow_in["ph"].AsString(), "f");
+  EXPECT_EQ(flow_in["bp"].AsString(), "e");
+  EXPECT_EQ(flow_in["tid"].AsString(), slice_in["tid"].AsString());
+  EXPECT_EQ(flow_in["pid"].AsString(), slice_in["pid"].AsString());
 
-  EXPECT_LE(slice_out["ts"].asInt64(), flow_out["ts"].asInt64());
-  EXPECT_GE(slice_in["ts"].asInt64(), flow_in["ts"].asInt64());
+  EXPECT_LE(slice_out["ts"].AsInt64(), flow_out["ts"].AsInt64());
+  EXPECT_GE(slice_in["ts"].AsInt64(), flow_in["ts"].AsInt64());
 
-  EXPECT_EQ(flow_out["id"].asString(), flow_in["id"].asString());
+  EXPECT_EQ(flow_out["id"].AsString(), flow_in["id"].AsString());
 }
 
 TEST_F(ExportJsonTest, StorageWithListArgs) {
@@ -555,7 +622,7 @@ TEST_F(ExportJsonTest, StorageWithListArgs) {
   StringId cat_id = context_.storage->InternString(base::StringView(kCategory));
   StringId name_id = context_.storage->InternString(base::StringView(kName));
   context_.storage->mutable_slice_table()->Insert(
-      {0, 0, track, cat_id, name_id, 0, 0, 0});
+      {0, 0, track, cat_id, name_id, 0});
 
   StringId arg_flat_key_id = context_.storage->InternString(
       base::StringView("debug.draw_duration_ms"));
@@ -581,15 +648,15 @@ TEST_F(ExportJsonTest, StorageWithListArgs) {
 
   EXPECT_TRUE(status.ok());
 
-  Json::Value result = ToJsonValue(ReadFile(output));
+  Dom result = ToJsonValue(ReadFile(output));
   EXPECT_EQ(result["traceEvents"].size(), 1u);
 
-  Json::Value event = result["traceEvents"][0];
-  EXPECT_EQ(event["cat"].asString(), kCategory);
-  EXPECT_EQ(event["name"].asString(), kName);
+  const auto& event = result["traceEvents"][0];
+  EXPECT_EQ(event["cat"].AsString(), kCategory);
+  EXPECT_EQ(event["name"].AsString(), kName);
   EXPECT_EQ(event["args"]["draw_duration_ms"].size(), 2u);
-  EXPECT_DOUBLE_EQ(event["args"]["draw_duration_ms"][0].asDouble(), kValues[0]);
-  EXPECT_DOUBLE_EQ(event["args"]["draw_duration_ms"][1].asDouble(), kValues[1]);
+  EXPECT_DOUBLE_EQ(event["args"]["draw_duration_ms"][0].AsDouble(), kValues[0]);
+  EXPECT_DOUBLE_EQ(event["args"]["draw_duration_ms"][1].AsDouble(), kValues[1]);
 }
 
 TEST_F(ExportJsonTest, StorageWithMultiplePointerArgs) {
@@ -604,7 +671,7 @@ TEST_F(ExportJsonTest, StorageWithMultiplePointerArgs) {
   StringId cat_id = context_.storage->InternString(base::StringView(kCategory));
   StringId name_id = context_.storage->InternString(base::StringView(kName));
   context_.storage->mutable_slice_table()->Insert(
-      {0, 0, track, cat_id, name_id, 0, 0, 0});
+      {0, 0, track, cat_id, name_id, 0});
 
   StringId arg_key0_id =
       context_.storage->InternString(base::StringView("arg0"));
@@ -628,14 +695,14 @@ TEST_F(ExportJsonTest, StorageWithMultiplePointerArgs) {
 
   EXPECT_TRUE(status.ok());
 
-  Json::Value result = ToJsonValue(ReadFile(output));
+  Dom result = ToJsonValue(ReadFile(output));
   EXPECT_EQ(result["traceEvents"].size(), 1u);
 
-  Json::Value event = result["traceEvents"][0];
-  EXPECT_EQ(event["cat"].asString(), kCategory);
-  EXPECT_EQ(event["name"].asString(), kName);
-  EXPECT_EQ(event["args"]["arg0"].asString(), "0x1");
-  EXPECT_EQ(event["args"]["arg1"].asString(), "0xffffffffffffffff");
+  const auto& event = result["traceEvents"][0];
+  EXPECT_EQ(event["cat"].AsString(), kCategory);
+  EXPECT_EQ(event["name"].AsString(), kName);
+  EXPECT_EQ(event["args"]["arg0"].AsString(), "0x1");
+  EXPECT_EQ(event["args"]["arg1"].AsString(), "0xffffffffffffffff");
 }
 
 TEST_F(ExportJsonTest, StorageWithObjectListArgs) {
@@ -649,7 +716,7 @@ TEST_F(ExportJsonTest, StorageWithObjectListArgs) {
   StringId cat_id = context_.storage->InternString(base::StringView(kCategory));
   StringId name_id = context_.storage->InternString(base::StringView(kName));
   context_.storage->mutable_slice_table()->Insert(
-      {0, 0, track, cat_id, name_id, 0, 0, 0});
+      {0, 0, track, cat_id, name_id, 0});
 
   StringId arg_flat_key_id =
       context_.storage->InternString(base::StringView("a.b"));
@@ -675,15 +742,15 @@ TEST_F(ExportJsonTest, StorageWithObjectListArgs) {
 
   EXPECT_TRUE(status.ok());
 
-  Json::Value result = ToJsonValue(ReadFile(output));
+  Dom result = ToJsonValue(ReadFile(output));
   EXPECT_EQ(result["traceEvents"].size(), 1u);
 
-  Json::Value event = result["traceEvents"][0];
-  EXPECT_EQ(event["cat"].asString(), kCategory);
-  EXPECT_EQ(event["name"].asString(), kName);
+  const auto& event = result["traceEvents"][0];
+  EXPECT_EQ(event["cat"].AsString(), kCategory);
+  EXPECT_EQ(event["name"].AsString(), kName);
   EXPECT_EQ(event["args"]["a"].size(), 2u);
-  EXPECT_EQ(event["args"]["a"][0]["b"].asInt(), kValues[0]);
-  EXPECT_EQ(event["args"]["a"][1]["b"].asInt(), kValues[1]);
+  EXPECT_EQ(event["args"]["a"][0]["b"].AsInt(), kValues[0]);
+  EXPECT_EQ(event["args"]["a"][1]["b"].AsInt(), kValues[1]);
 }
 
 TEST_F(ExportJsonTest, StorageWithNestedListArgs) {
@@ -697,7 +764,7 @@ TEST_F(ExportJsonTest, StorageWithNestedListArgs) {
   StringId cat_id = context_.storage->InternString(base::StringView(kCategory));
   StringId name_id = context_.storage->InternString(base::StringView(kName));
   context_.storage->mutable_slice_table()->Insert(
-      {0, 0, track, cat_id, name_id, 0, 0, 0});
+      {0, 0, track, cat_id, name_id, 0});
 
   StringId arg_flat_key_id =
       context_.storage->InternString(base::StringView("a"));
@@ -723,16 +790,16 @@ TEST_F(ExportJsonTest, StorageWithNestedListArgs) {
 
   EXPECT_TRUE(status.ok());
 
-  Json::Value result = ToJsonValue(ReadFile(output));
+  Dom result = ToJsonValue(ReadFile(output));
   EXPECT_EQ(result["traceEvents"].size(), 1u);
 
-  Json::Value event = result["traceEvents"][0];
-  EXPECT_EQ(event["cat"].asString(), kCategory);
-  EXPECT_EQ(event["name"].asString(), kName);
+  const auto& event = result["traceEvents"][0];
+  EXPECT_EQ(event["cat"].AsString(), kCategory);
+  EXPECT_EQ(event["name"].AsString(), kName);
   EXPECT_EQ(event["args"]["a"].size(), 1u);
   EXPECT_EQ(event["args"]["a"][0].size(), 2u);
-  EXPECT_EQ(event["args"]["a"][0][0].asInt(), kValues[0]);
-  EXPECT_EQ(event["args"]["a"][0][1].asInt(), kValues[1]);
+  EXPECT_EQ(event["args"]["a"][0][0].AsInt(), kValues[0]);
+  EXPECT_EQ(event["args"]["a"][0][1].AsInt(), kValues[1]);
 }
 
 TEST_F(ExportJsonTest, StorageWithLegacyJsonArgs) {
@@ -745,7 +812,7 @@ TEST_F(ExportJsonTest, StorageWithLegacyJsonArgs) {
   StringId cat_id = context_.storage->InternString(base::StringView(kCategory));
   StringId name_id = context_.storage->InternString(base::StringView(kName));
   context_.storage->mutable_slice_table()->Insert(
-      {0, 0, track, cat_id, name_id, 0, 0, 0});
+      {0, 0, track, cat_id, name_id, 0});
 
   StringId arg_key_id = context_.storage->InternString(base::StringView("a"));
   StringId arg_value_id =
@@ -764,13 +831,13 @@ TEST_F(ExportJsonTest, StorageWithLegacyJsonArgs) {
 
   EXPECT_TRUE(status.ok());
 
-  Json::Value result = ToJsonValue(ReadFile(output));
+  Dom result = ToJsonValue(ReadFile(output));
   EXPECT_EQ(result["traceEvents"].size(), 1u);
 
-  Json::Value event = result["traceEvents"][0];
-  EXPECT_EQ(event["cat"].asString(), kCategory);
-  EXPECT_EQ(event["name"].asString(), kName);
-  EXPECT_EQ(event["args"]["a"]["b"].asInt(), 123);
+  const auto& event = result["traceEvents"][0];
+  EXPECT_EQ(event["cat"].AsString(), kCategory);
+  EXPECT_EQ(event["name"].AsString(), kName);
+  EXPECT_EQ(event["args"]["a"]["b"].AsInt(), 123);
 }
 
 TEST_F(ExportJsonTest, InstantEvent) {
@@ -791,7 +858,7 @@ TEST_F(ExportJsonTest, InstantEvent) {
   StringId cat_id = context_.storage->InternString(base::StringView(kCategory));
   StringId name_id = context_.storage->InternString(base::StringView(kName));
   context_.storage->mutable_slice_table()->Insert(
-      {kTimestamp, 0, track, cat_id, name_id, 0, 0, 0});
+      {kTimestamp, 0, track, cat_id, name_id, 0});
 
   // Global track.
   TrackEventTracker track_event_tracker(&context_);
@@ -799,7 +866,7 @@ TEST_F(ExportJsonTest, InstantEvent) {
       TrackEventTracker::kDefaultDescriptorTrackUuid, kNullStringId,
       std::nullopt);
   context_.storage->mutable_slice_table()->Insert(
-      {kTimestamp2, 0, track2, cat_id, name_id, 0, 0, 0});
+      {kTimestamp2, 0, track2, cat_id, name_id, 0});
 
   // Async event track.
   TrackEventTracker::DescriptorTrackReservation reservation;
@@ -808,7 +875,7 @@ TEST_F(ExportJsonTest, InstantEvent) {
   TrackId track3 = *track_event_tracker.InternDescriptorTrackInstant(
       1234, kNullStringId, std::nullopt);
   context_.storage->mutable_slice_table()->Insert(
-      {kTimestamp3, 0, track3, cat_id, name_id, 0, 0, 0});
+      {kTimestamp3, 0, track3, cat_id, name_id, 0});
 
   base::TempFile temp_file = base::TempFile::Create();
   FILE* output = fopen(temp_file.path().c_str(), "w+e");
@@ -816,29 +883,29 @@ TEST_F(ExportJsonTest, InstantEvent) {
 
   EXPECT_TRUE(status.ok());
 
-  Json::Value result = ToJsonValue(ReadFile(output));
+  Dom result = ToJsonValue(ReadFile(output));
   EXPECT_EQ(result["traceEvents"].size(), 3u);
 
-  Json::Value event = result["traceEvents"][0];
-  EXPECT_EQ(event["ph"].asString(), "I");
-  EXPECT_EQ(event["ts"].asInt64(), kTimestamp / 1000);
-  EXPECT_EQ(event["s"].asString(), "g");
-  EXPECT_EQ(event["cat"].asString(), kCategory);
-  EXPECT_EQ(event["name"].asString(), kName);
+  const auto& event = result["traceEvents"][0];
+  EXPECT_EQ(event["ph"].AsString(), "I");
+  EXPECT_EQ(event["ts"].AsInt64(), kTimestamp / 1000);
+  EXPECT_EQ(event["s"].AsString(), "g");
+  EXPECT_EQ(event["cat"].AsString(), kCategory);
+  EXPECT_EQ(event["name"].AsString(), kName);
 
-  Json::Value event2 = result["traceEvents"][1];
-  EXPECT_EQ(event2["ph"].asString(), "I");
-  EXPECT_EQ(event2["ts"].asInt64(), kTimestamp2 / 1000);
-  EXPECT_EQ(event2["s"].asString(), "g");
-  EXPECT_EQ(event2["cat"].asString(), kCategory);
-  EXPECT_EQ(event2["name"].asString(), kName);
+  const auto& event2 = result["traceEvents"][1];
+  EXPECT_EQ(event2["ph"].AsString(), "I");
+  EXPECT_EQ(event2["ts"].AsInt64(), kTimestamp2 / 1000);
+  EXPECT_EQ(event2["s"].AsString(), "g");
+  EXPECT_EQ(event2["cat"].AsString(), kCategory);
+  EXPECT_EQ(event2["name"].AsString(), kName);
 
-  Json::Value event3 = result["traceEvents"][2];
-  EXPECT_EQ(event3["ph"].asString(), "n");
-  EXPECT_EQ(event3["ts"].asInt64(), kTimestamp3 / 1000);
-  EXPECT_EQ(event3["id"].asString(), "0x2");
-  EXPECT_EQ(event3["cat"].asString(), kCategory);
-  EXPECT_EQ(event3["name"].asString(), kName);
+  const auto& event3 = result["traceEvents"][2];
+  EXPECT_EQ(event3["ph"].AsString(), "n");
+  EXPECT_EQ(event3["ts"].AsInt64(), kTimestamp3 / 1000);
+  EXPECT_EQ(event3["id"].AsString(), "0x2");
+  EXPECT_EQ(event3["cat"].AsString(), kCategory);
+  EXPECT_EQ(event3["name"].AsString(), kName);
 }
 
 TEST_F(ExportJsonTest, InstantEventOnThread) {
@@ -853,7 +920,7 @@ TEST_F(ExportJsonTest, InstantEventOnThread) {
   StringId cat_id = context_.storage->InternString(base::StringView(kCategory));
   StringId name_id = context_.storage->InternString(base::StringView(kName));
   context_.storage->mutable_slice_table()->Insert(
-      {kTimestamp, 0, track, cat_id, name_id, 0, 0, 0});
+      {kTimestamp, 0, track, cat_id, name_id, 0});
 
   base::TempFile temp_file = base::TempFile::Create();
   FILE* output = fopen(temp_file.path().c_str(), "w+e");
@@ -861,16 +928,16 @@ TEST_F(ExportJsonTest, InstantEventOnThread) {
 
   EXPECT_TRUE(status.ok());
 
-  Json::Value result = ToJsonValue(ReadFile(output));
+  Dom result = ToJsonValue(ReadFile(output));
   EXPECT_EQ(result["traceEvents"].size(), 1u);
 
-  Json::Value event = result["traceEvents"][0];
-  EXPECT_EQ(event["tid"].asInt(), static_cast<int>(kThreadID));
-  EXPECT_EQ(event["ph"].asString(), "I");
-  EXPECT_EQ(event["ts"].asInt64(), kTimestamp / 1000);
-  EXPECT_EQ(event["s"].asString(), "t");
-  EXPECT_EQ(event["cat"].asString(), kCategory);
-  EXPECT_EQ(event["name"].asString(), kName);
+  const auto& event = result["traceEvents"][0];
+  EXPECT_EQ(event["tid"].AsInt(), static_cast<int>(kThreadID));
+  EXPECT_EQ(event["ph"].AsString(), "I");
+  EXPECT_EQ(event["ts"].AsInt64(), kTimestamp / 1000);
+  EXPECT_EQ(event["s"].AsString(), "t");
+  EXPECT_EQ(event["cat"].AsString(), kCategory);
+  EXPECT_EQ(event["name"].AsString(), kName);
 }
 
 TEST_F(ExportJsonTest, DuplicatePidAndTid) {
@@ -921,15 +988,15 @@ TEST_F(ExportJsonTest, DuplicatePidAndTid) {
       context_.storage->InternString(base::StringView("name2b"));
 
   context_.storage->mutable_slice_table()->Insert(
-      {10000, 0, track1a, cat_id, name1a_id, 0, 0, 0});
+      {10000, 0, track1a, cat_id, name1a_id, 0});
   context_.storage->mutable_slice_table()->Insert(
-      {20000, 1000, track1b, cat_id, name1b_id, 0, 0, 0});
+      {20000, 1000, track1b, cat_id, name1b_id, 0});
   context_.storage->mutable_slice_table()->Insert(
-      {30000, 0, track1c, cat_id, name1c_id, 0, 0, 0});
+      {30000, 0, track1c, cat_id, name1c_id, 0});
   context_.storage->mutable_slice_table()->Insert(
-      {40000, 0, track2a, cat_id, name2a_id, 0, 0, 0});
+      {40000, 0, track2a, cat_id, name2a_id, 0});
   context_.storage->mutable_slice_table()->Insert(
-      {50000, 1000, track2b, cat_id, name2b_id, 0, 0, 0});
+      {50000, 1000, track2b, cat_id, name2b_id, 0});
 
   base::TempFile temp_file = base::TempFile::Create();
   FILE* output = fopen(temp_file.path().c_str(), "w+e");
@@ -937,48 +1004,48 @@ TEST_F(ExportJsonTest, DuplicatePidAndTid) {
 
   EXPECT_TRUE(status.ok());
 
-  Json::Value result = ToJsonValue(ReadFile(output));
+  Dom result = ToJsonValue(ReadFile(output));
   EXPECT_EQ(result["traceEvents"].size(), 5u);
 
-  EXPECT_EQ(result["traceEvents"][0]["pid"].asInt(), 1);
-  EXPECT_EQ(result["traceEvents"][0]["tid"].asInt(), 1);
-  EXPECT_EQ(result["traceEvents"][0]["ph"].asString(), "I");
-  EXPECT_EQ(result["traceEvents"][0]["ts"].asInt64(), 10);
-  EXPECT_EQ(result["traceEvents"][0]["cat"].asString(), "cat");
-  EXPECT_EQ(result["traceEvents"][0]["name"].asString(), "name1a");
+  EXPECT_EQ(result["traceEvents"][0]["pid"].AsInt(), 1);
+  EXPECT_EQ(result["traceEvents"][0]["tid"].AsInt(), 1);
+  EXPECT_EQ(result["traceEvents"][0]["ph"].AsString(), "I");
+  EXPECT_EQ(result["traceEvents"][0]["ts"].AsInt64(), 10);
+  EXPECT_EQ(result["traceEvents"][0]["cat"].AsString(), "cat");
+  EXPECT_EQ(result["traceEvents"][0]["name"].AsString(), "name1a");
 
-  EXPECT_EQ(result["traceEvents"][1]["pid"].asInt(), 1);
-  EXPECT_EQ(result["traceEvents"][1]["tid"].asInt(), 2);
-  EXPECT_EQ(result["traceEvents"][1]["ph"].asString(), "X");
-  EXPECT_EQ(result["traceEvents"][1]["ts"].asInt64(), 20);
-  EXPECT_EQ(result["traceEvents"][1]["dur"].asInt64(), 1);
-  EXPECT_EQ(result["traceEvents"][1]["cat"].asString(), "cat");
-  EXPECT_EQ(result["traceEvents"][1]["name"].asString(), "name1b");
+  EXPECT_EQ(result["traceEvents"][1]["pid"].AsInt(), 1);
+  EXPECT_EQ(result["traceEvents"][1]["tid"].AsInt(), 2);
+  EXPECT_EQ(result["traceEvents"][1]["ph"].AsString(), "X");
+  EXPECT_EQ(result["traceEvents"][1]["ts"].AsInt64(), 20);
+  EXPECT_EQ(result["traceEvents"][1]["dur"].AsInt64(), 1);
+  EXPECT_EQ(result["traceEvents"][1]["cat"].AsString(), "cat");
+  EXPECT_EQ(result["traceEvents"][1]["name"].AsString(), "name1b");
 
-  EXPECT_EQ(result["traceEvents"][2]["pid"].asInt(), 1);
-  EXPECT_EQ(result["traceEvents"][2]["tid"].asInt(),
+  EXPECT_EQ(result["traceEvents"][2]["pid"].AsInt(), 1);
+  EXPECT_EQ(result["traceEvents"][2]["tid"].AsInt(),
             static_cast<int>(std::numeric_limits<uint32_t>::max() - 1u));
-  EXPECT_EQ(result["traceEvents"][2]["ph"].asString(), "I");
-  EXPECT_EQ(result["traceEvents"][2]["ts"].asInt64(), 30);
-  EXPECT_EQ(result["traceEvents"][2]["cat"].asString(), "cat");
-  EXPECT_EQ(result["traceEvents"][2]["name"].asString(), "name1c");
+  EXPECT_EQ(result["traceEvents"][2]["ph"].AsString(), "I");
+  EXPECT_EQ(result["traceEvents"][2]["ts"].AsInt64(), 30);
+  EXPECT_EQ(result["traceEvents"][2]["cat"].AsString(), "cat");
+  EXPECT_EQ(result["traceEvents"][2]["name"].AsString(), "name1c");
 
-  EXPECT_EQ(result["traceEvents"][3]["pid"].asInt(),
+  EXPECT_EQ(result["traceEvents"][3]["pid"].AsInt(),
             static_cast<int>(std::numeric_limits<uint32_t>::max()));
-  EXPECT_EQ(result["traceEvents"][3]["tid"].asInt(), 1);
-  EXPECT_EQ(result["traceEvents"][3]["ph"].asString(), "I");
-  EXPECT_EQ(result["traceEvents"][3]["ts"].asInt64(), 40);
-  EXPECT_EQ(result["traceEvents"][3]["cat"].asString(), "cat");
-  EXPECT_EQ(result["traceEvents"][3]["name"].asString(), "name2a");
+  EXPECT_EQ(result["traceEvents"][3]["tid"].AsInt(), 1);
+  EXPECT_EQ(result["traceEvents"][3]["ph"].AsString(), "I");
+  EXPECT_EQ(result["traceEvents"][3]["ts"].AsInt64(), 40);
+  EXPECT_EQ(result["traceEvents"][3]["cat"].AsString(), "cat");
+  EXPECT_EQ(result["traceEvents"][3]["name"].AsString(), "name2a");
 
-  EXPECT_EQ(result["traceEvents"][4]["pid"].asInt(),
+  EXPECT_EQ(result["traceEvents"][4]["pid"].AsInt(),
             static_cast<int>(std::numeric_limits<uint32_t>::max()));
-  EXPECT_EQ(result["traceEvents"][4]["tid"].asInt(), 2);
-  EXPECT_EQ(result["traceEvents"][4]["ph"].asString(), "X");
-  EXPECT_EQ(result["traceEvents"][4]["ts"].asInt64(), 50);
-  EXPECT_EQ(result["traceEvents"][1]["dur"].asInt64(), 1);
-  EXPECT_EQ(result["traceEvents"][4]["cat"].asString(), "cat");
-  EXPECT_EQ(result["traceEvents"][4]["name"].asString(), "name2b");
+  EXPECT_EQ(result["traceEvents"][4]["tid"].AsInt(), 2);
+  EXPECT_EQ(result["traceEvents"][4]["ph"].AsString(), "X");
+  EXPECT_EQ(result["traceEvents"][4]["ts"].AsInt64(), 50);
+  EXPECT_EQ(result["traceEvents"][1]["dur"].AsInt64(), 1);
+  EXPECT_EQ(result["traceEvents"][4]["cat"].AsString(), "cat");
+  EXPECT_EQ(result["traceEvents"][4]["name"].AsString(), "name2b");
 }
 
 TEST_F(ExportJsonTest, AsyncEvents) {
@@ -1010,7 +1077,7 @@ TEST_F(ExportJsonTest, AsyncEvents) {
       /*source_scope=*/kNullStringId, TrackCompressor::AsyncSliceType::kBegin);
 
   context_.storage->mutable_slice_table()->Insert(
-      {kTimestamp, kDuration, track, cat_id, name_id, 0, 0, 0});
+      {kTimestamp, kDuration, track, cat_id, name_id, 0});
   StringId arg_key_id =
       context_.storage->InternString(base::StringView(kArgName));
   GlobalArgsTracker::Arg arg;
@@ -1030,14 +1097,14 @@ TEST_F(ExportJsonTest, AsyncEvents) {
 
   // Child event with same timestamps as first one.
   context_.storage->mutable_slice_table()->Insert(
-      {kTimestamp, kDuration, track, cat_id, name2_id, 0, 0, 0});
+      {kTimestamp, kDuration, track, cat_id, name2_id, 0});
   ArgSetId args2 =
       context_.global_args_tracker->AddArgSet({source_id_arg}, 0, 1);
   slice[1].set_arg_set_id(args2);
 
   // Another overlapping async event on a different track.
   context_.storage->mutable_slice_table()->Insert(
-      {kTimestamp3, kDuration3, track2, cat_id, name3_id, 0, 0, 0});
+      {kTimestamp3, kDuration3, track2, cat_id, name3_id, 0});
   source_id_arg.value = Variadic::Integer(kSourceId2);
   ArgSetId args3 =
       context_.global_args_tracker->AddArgSet({source_id_arg}, 0, 1);
@@ -1049,82 +1116,82 @@ TEST_F(ExportJsonTest, AsyncEvents) {
 
   EXPECT_TRUE(status.ok());
 
-  Json::Value result = ToJsonValue(ReadFile(output));
+  Dom result = ToJsonValue(ReadFile(output));
   EXPECT_EQ(result["traceEvents"].size(), 6u);
 
   // Events should be sorted by timestamp, with child slice's end before its
   // parent.
 
-  Json::Value begin_event1 = result["traceEvents"][0];
-  EXPECT_EQ(begin_event1["ph"].asString(), "b");
-  EXPECT_EQ(begin_event1["ts"].asInt64(), kTimestamp / 1000);
-  EXPECT_EQ(begin_event1["pid"].asInt(), static_cast<int>(kProcessID));
-  EXPECT_EQ(begin_event1["id2"]["local"].asString(), "0xeb");
-  EXPECT_EQ(begin_event1["cat"].asString(), kCategory);
-  EXPECT_EQ(begin_event1["name"].asString(), kName);
-  EXPECT_EQ(begin_event1["args"][kArgName].asInt(), kArgValue);
-  EXPECT_FALSE(begin_event1.isMember("tts"));
-  EXPECT_FALSE(begin_event1.isMember("use_async_tts"));
+  const auto& begin_event1 = result["traceEvents"][0];
+  EXPECT_EQ(begin_event1["ph"].AsString(), "b");
+  EXPECT_EQ(begin_event1["ts"].AsInt64(), kTimestamp / 1000);
+  EXPECT_EQ(begin_event1["pid"].AsInt(), static_cast<int>(kProcessID));
+  EXPECT_EQ(begin_event1["id2"]["local"].AsString(), "0xeb");
+  EXPECT_EQ(begin_event1["cat"].AsString(), kCategory);
+  EXPECT_EQ(begin_event1["name"].AsString(), kName);
+  EXPECT_EQ(begin_event1["args"][kArgName].AsInt(), kArgValue);
+  EXPECT_FALSE(begin_event1.HasMember("tts"));
+  EXPECT_FALSE(begin_event1.HasMember("use_async_tts"));
 
-  Json::Value begin_event2 = result["traceEvents"][1];
-  EXPECT_EQ(begin_event2["ph"].asString(), "b");
-  EXPECT_EQ(begin_event2["ts"].asInt64(), kTimestamp / 1000);
-  EXPECT_EQ(begin_event2["pid"].asInt(), static_cast<int>(kProcessID));
-  EXPECT_EQ(begin_event2["id2"]["local"].asString(), "0xeb");
-  EXPECT_EQ(begin_event2["cat"].asString(), kCategory);
-  EXPECT_EQ(begin_event2["name"].asString(), kName2);
-  EXPECT_TRUE(begin_event2["args"].isObject());
+  const auto& begin_event2 = result["traceEvents"][1];
+  EXPECT_EQ(begin_event2["ph"].AsString(), "b");
+  EXPECT_EQ(begin_event2["ts"].AsInt64(), kTimestamp / 1000);
+  EXPECT_EQ(begin_event2["pid"].AsInt(), static_cast<int>(kProcessID));
+  EXPECT_EQ(begin_event2["id2"]["local"].AsString(), "0xeb");
+  EXPECT_EQ(begin_event2["cat"].AsString(), kCategory);
+  EXPECT_EQ(begin_event2["name"].AsString(), kName2);
+  EXPECT_TRUE(begin_event2["args"].IsObject());
   EXPECT_EQ(begin_event2["args"].size(), 0u);
-  EXPECT_FALSE(begin_event2.isMember("tts"));
-  EXPECT_FALSE(begin_event2.isMember("use_async_tts"));
+  EXPECT_FALSE(begin_event2.HasMember("tts"));
+  EXPECT_FALSE(begin_event2.HasMember("use_async_tts"));
 
-  Json::Value begin_event3 = result["traceEvents"][2];
-  EXPECT_EQ(begin_event3["ph"].asString(), "b");
-  EXPECT_EQ(begin_event3["ts"].asInt64(), kTimestamp3 / 1000);
-  EXPECT_EQ(begin_event3["pid"].asInt(), static_cast<int>(kProcessID));
-  EXPECT_EQ(begin_event3["id2"]["local"].asString(), "0xec");
-  EXPECT_EQ(begin_event3["cat"].asString(), kCategory);
-  EXPECT_EQ(begin_event3["name"].asString(), kName3);
-  EXPECT_TRUE(begin_event3["args"].isObject());
+  const auto& begin_event3 = result["traceEvents"][2];
+  EXPECT_EQ(begin_event3["ph"].AsString(), "b");
+  EXPECT_EQ(begin_event3["ts"].AsInt64(), kTimestamp3 / 1000);
+  EXPECT_EQ(begin_event3["pid"].AsInt(), static_cast<int>(kProcessID));
+  EXPECT_EQ(begin_event3["id2"]["local"].AsString(), "0xec");
+  EXPECT_EQ(begin_event3["cat"].AsString(), kCategory);
+  EXPECT_EQ(begin_event3["name"].AsString(), kName3);
+  EXPECT_TRUE(begin_event3["args"].IsObject());
   EXPECT_EQ(begin_event3["args"].size(), 0u);
-  EXPECT_FALSE(begin_event3.isMember("tts"));
-  EXPECT_FALSE(begin_event3.isMember("use_async_tts"));
+  EXPECT_FALSE(begin_event3.HasMember("tts"));
+  EXPECT_FALSE(begin_event3.HasMember("use_async_tts"));
 
-  Json::Value end_event2 = result["traceEvents"][3];
-  EXPECT_EQ(end_event2["ph"].asString(), "e");
-  EXPECT_EQ(end_event2["ts"].asInt64(), (kTimestamp + kDuration) / 1000);
-  EXPECT_EQ(end_event2["pid"].asInt(), static_cast<int>(kProcessID));
-  EXPECT_EQ(end_event2["id2"]["local"].asString(), "0xeb");
-  EXPECT_EQ(end_event2["cat"].asString(), kCategory);
-  EXPECT_EQ(end_event2["name"].asString(), kName2);
-  EXPECT_TRUE(end_event2["args"].isObject());
+  const auto& end_event2 = result["traceEvents"][3];
+  EXPECT_EQ(end_event2["ph"].AsString(), "e");
+  EXPECT_EQ(end_event2["ts"].AsInt64(), (kTimestamp + kDuration) / 1000);
+  EXPECT_EQ(end_event2["pid"].AsInt(), static_cast<int>(kProcessID));
+  EXPECT_EQ(end_event2["id2"]["local"].AsString(), "0xeb");
+  EXPECT_EQ(end_event2["cat"].AsString(), kCategory);
+  EXPECT_EQ(end_event2["name"].AsString(), kName2);
+  EXPECT_TRUE(end_event2["args"].IsObject());
   EXPECT_EQ(end_event2["args"].size(), 0u);
-  EXPECT_FALSE(end_event2.isMember("tts"));
-  EXPECT_FALSE(end_event2.isMember("use_async_tts"));
+  EXPECT_FALSE(end_event2.HasMember("tts"));
+  EXPECT_FALSE(end_event2.HasMember("use_async_tts"));
 
-  Json::Value end_event1 = result["traceEvents"][4];
-  EXPECT_EQ(end_event1["ph"].asString(), "e");
-  EXPECT_EQ(end_event1["ts"].asInt64(), (kTimestamp + kDuration) / 1000);
-  EXPECT_EQ(end_event1["pid"].asInt(), static_cast<int>(kProcessID));
-  EXPECT_EQ(end_event1["id2"]["local"].asString(), "0xeb");
-  EXPECT_EQ(end_event1["cat"].asString(), kCategory);
-  EXPECT_EQ(end_event1["name"].asString(), kName);
-  EXPECT_TRUE(end_event1["args"].isObject());
+  const auto& end_event1 = result["traceEvents"][4];
+  EXPECT_EQ(end_event1["ph"].AsString(), "e");
+  EXPECT_EQ(end_event1["ts"].AsInt64(), (kTimestamp + kDuration) / 1000);
+  EXPECT_EQ(end_event1["pid"].AsInt(), static_cast<int>(kProcessID));
+  EXPECT_EQ(end_event1["id2"]["local"].AsString(), "0xeb");
+  EXPECT_EQ(end_event1["cat"].AsString(), kCategory);
+  EXPECT_EQ(end_event1["name"].AsString(), kName);
+  EXPECT_TRUE(end_event1["args"].IsObject());
   EXPECT_EQ(end_event1["args"].size(), 0u);
-  EXPECT_FALSE(end_event1.isMember("tts"));
-  EXPECT_FALSE(end_event1.isMember("use_async_tts"));
+  EXPECT_FALSE(end_event1.HasMember("tts"));
+  EXPECT_FALSE(end_event1.HasMember("use_async_tts"));
 
-  Json::Value end_event3 = result["traceEvents"][5];
-  EXPECT_EQ(end_event3["ph"].asString(), "e");
-  EXPECT_EQ(end_event3["ts"].asInt64(), (kTimestamp3 + kDuration3) / 1000);
-  EXPECT_EQ(end_event3["pid"].asInt(), static_cast<int>(kProcessID));
-  EXPECT_EQ(end_event3["id2"]["local"].asString(), "0xec");
-  EXPECT_EQ(end_event3["cat"].asString(), kCategory);
-  EXPECT_EQ(end_event3["name"].asString(), kName3);
-  EXPECT_TRUE(end_event3["args"].isObject());
+  const auto& end_event3 = result["traceEvents"][5];
+  EXPECT_EQ(end_event3["ph"].AsString(), "e");
+  EXPECT_EQ(end_event3["ts"].AsInt64(), (kTimestamp3 + kDuration3) / 1000);
+  EXPECT_EQ(end_event3["pid"].AsInt(), static_cast<int>(kProcessID));
+  EXPECT_EQ(end_event3["id2"]["local"].AsString(), "0xec");
+  EXPECT_EQ(end_event3["cat"].AsString(), kCategory);
+  EXPECT_EQ(end_event3["name"].AsString(), kName3);
+  EXPECT_TRUE(end_event3["args"].IsObject());
   EXPECT_EQ(end_event3["args"].size(), 0u);
-  EXPECT_FALSE(end_event3.isMember("tts"));
-  EXPECT_FALSE(end_event3.isMember("use_async_tts"));
+  EXPECT_FALSE(end_event3.HasMember("tts"));
+  EXPECT_FALSE(end_event3.HasMember("use_async_tts"));
 }
 
 TEST_F(ExportJsonTest, LegacyAsyncEvents) {
@@ -1170,7 +1237,7 @@ TEST_F(ExportJsonTest, LegacyAsyncEvents) {
       /*source_scope=*/kNullStringId, TrackCompressor::AsyncSliceType::kBegin);
 
   context_.storage->mutable_slice_table()->Insert(
-      {kTimestamp, kDuration, track, cat_id, name_id, 0, 0, 0});
+      {kTimestamp, kDuration, track, cat_id, name_id, 0});
   std::vector<Arg> args1;
   arg_inserter("arg1", "value1", args1);
   arg_inserter("legacy_event.phase", "S", args1);
@@ -1187,7 +1254,7 @@ TEST_F(ExportJsonTest, LegacyAsyncEvents) {
 
   // Step event with first event as parent.
   context_.storage->mutable_slice_table()->Insert(
-      {kTimestamp2, kDuration2, track, cat_id, name2_id, 0, 0, 0});
+      {kTimestamp2, kDuration2, track, cat_id, name2_id, 0});
   std::vector<Arg> step_args;
   arg_inserter("arg2", "value2", step_args);
   arg_inserter("legacy_event.phase", "T", step_args);
@@ -1198,7 +1265,7 @@ TEST_F(ExportJsonTest, LegacyAsyncEvents) {
 
   // Another overlapping async event on a different track.
   context_.storage->mutable_slice_table()->Insert(
-      {kTimestamp3, kDuration3, track2, cat_id, name3_id, 0, 0, 0});
+      {kTimestamp3, kDuration3, track2, cat_id, name3_id, 0});
   std::vector<Arg> args3;
   arg_inserter("legacy_event.phase", "S", args3);
   source_id_arg.value = Variadic::Integer(kSourceId2);
@@ -1212,71 +1279,71 @@ TEST_F(ExportJsonTest, LegacyAsyncEvents) {
 
   EXPECT_TRUE(status.ok());
 
-  Json::Value result = ToJsonValue(ReadFile(output));
+  Dom result = ToJsonValue(ReadFile(output));
   EXPECT_EQ(result["traceEvents"].size(), 5u);
 
   // Events should be sorted by timestamp, with child slice's end before its
   // parent.
 
-  Json::Value begin_event1 = result["traceEvents"][0];
-  EXPECT_EQ(begin_event1["ph"].asString(), "S");
-  EXPECT_EQ(begin_event1["ts"].asInt64(), kTimestamp / 1000);
-  EXPECT_EQ(begin_event1["pid"].asInt(), static_cast<int>(kProcessID));
-  EXPECT_EQ(begin_event1["id2"]["local"].asString(), "0xeb");
-  EXPECT_EQ(begin_event1["cat"].asString(), kCategory);
-  EXPECT_EQ(begin_event1["name"].asString(), kName);
-  EXPECT_FALSE(begin_event1.isMember("tts"));
-  EXPECT_FALSE(begin_event1.isMember("use_async_tts"));
+  const auto& begin_event1 = result["traceEvents"][0];
+  EXPECT_EQ(begin_event1["ph"].AsString(), "S");
+  EXPECT_EQ(begin_event1["ts"].AsInt64(), kTimestamp / 1000);
+  EXPECT_EQ(begin_event1["pid"].AsInt(), static_cast<int>(kProcessID));
+  EXPECT_EQ(begin_event1["id2"]["local"].AsString(), "0xeb");
+  EXPECT_EQ(begin_event1["cat"].AsString(), kCategory);
+  EXPECT_EQ(begin_event1["name"].AsString(), kName);
+  EXPECT_FALSE(begin_event1.HasMember("tts"));
+  EXPECT_FALSE(begin_event1.HasMember("use_async_tts"));
   EXPECT_EQ(begin_event1["args"].size(), 1u);
-  EXPECT_EQ(begin_event1["args"]["arg1"].asString(), "value1");
+  EXPECT_EQ(begin_event1["args"]["arg1"].AsString(), "value1");
 
-  Json::Value step_event = result["traceEvents"][1];
-  EXPECT_EQ(step_event["ph"].asString(), "T");
-  EXPECT_EQ(step_event["ts"].asInt64(), kTimestamp2 / 1000);
-  EXPECT_EQ(step_event["pid"].asInt(), static_cast<int>(kProcessID));
-  EXPECT_EQ(step_event["id2"]["local"].asString(), "0xeb");
-  EXPECT_EQ(step_event["cat"].asString(), kCategory);
-  EXPECT_EQ(step_event["name"].asString(), kName2);
-  EXPECT_TRUE(step_event["args"].isObject());
+  const auto& step_event = result["traceEvents"][1];
+  EXPECT_EQ(step_event["ph"].AsString(), "T");
+  EXPECT_EQ(step_event["ts"].AsInt64(), kTimestamp2 / 1000);
+  EXPECT_EQ(step_event["pid"].AsInt(), static_cast<int>(kProcessID));
+  EXPECT_EQ(step_event["id2"]["local"].AsString(), "0xeb");
+  EXPECT_EQ(step_event["cat"].AsString(), kCategory);
+  EXPECT_EQ(step_event["name"].AsString(), kName2);
+  EXPECT_TRUE(step_event["args"].IsObject());
   EXPECT_EQ(step_event["args"].size(), 2u);
-  EXPECT_EQ(step_event["args"]["arg2"].asString(), "value2");
-  EXPECT_EQ(step_event["args"]["step"].asString(), "Step1");
+  EXPECT_EQ(step_event["args"]["arg2"].AsString(), "value2");
+  EXPECT_EQ(step_event["args"]["step"].AsString(), "Step1");
 
-  Json::Value begin_event2 = result["traceEvents"][2];
-  EXPECT_EQ(begin_event2["ph"].asString(), "S");
-  EXPECT_EQ(begin_event2["ts"].asInt64(), kTimestamp3 / 1000);
-  EXPECT_EQ(begin_event2["pid"].asInt(), static_cast<int>(kProcessID));
-  EXPECT_EQ(begin_event2["id2"]["local"].asString(), "0xec");
-  EXPECT_EQ(begin_event2["cat"].asString(), kCategory);
-  EXPECT_EQ(begin_event2["name"].asString(), kName3);
-  EXPECT_TRUE(begin_event2["args"].isObject());
+  const auto& begin_event2 = result["traceEvents"][2];
+  EXPECT_EQ(begin_event2["ph"].AsString(), "S");
+  EXPECT_EQ(begin_event2["ts"].AsInt64(), kTimestamp3 / 1000);
+  EXPECT_EQ(begin_event2["pid"].AsInt(), static_cast<int>(kProcessID));
+  EXPECT_EQ(begin_event2["id2"]["local"].AsString(), "0xec");
+  EXPECT_EQ(begin_event2["cat"].AsString(), kCategory);
+  EXPECT_EQ(begin_event2["name"].AsString(), kName3);
+  EXPECT_TRUE(begin_event2["args"].IsObject());
   EXPECT_EQ(begin_event2["args"].size(), 0u);
-  EXPECT_FALSE(begin_event2.isMember("tts"));
-  EXPECT_FALSE(begin_event2.isMember("use_async_tts"));
+  EXPECT_FALSE(begin_event2.HasMember("tts"));
+  EXPECT_FALSE(begin_event2.HasMember("use_async_tts"));
 
-  Json::Value end_event1 = result["traceEvents"][3];
-  EXPECT_EQ(end_event1["ph"].asString(), "F");
-  EXPECT_EQ(end_event1["ts"].asInt64(), (kTimestamp + kDuration) / 1000);
-  EXPECT_EQ(end_event1["pid"].asInt(), static_cast<int>(kProcessID));
-  EXPECT_EQ(end_event1["id2"]["local"].asString(), "0xeb");
-  EXPECT_EQ(end_event1["cat"].asString(), kCategory);
-  EXPECT_EQ(end_event1["name"].asString(), kName);
-  EXPECT_TRUE(end_event1["args"].isObject());
+  const auto& end_event1 = result["traceEvents"][3];
+  EXPECT_EQ(end_event1["ph"].AsString(), "F");
+  EXPECT_EQ(end_event1["ts"].AsInt64(), (kTimestamp + kDuration) / 1000);
+  EXPECT_EQ(end_event1["pid"].AsInt(), static_cast<int>(kProcessID));
+  EXPECT_EQ(end_event1["id2"]["local"].AsString(), "0xeb");
+  EXPECT_EQ(end_event1["cat"].AsString(), kCategory);
+  EXPECT_EQ(end_event1["name"].AsString(), kName);
+  EXPECT_TRUE(end_event1["args"].IsObject());
   EXPECT_EQ(end_event1["args"].size(), 0u);
-  EXPECT_FALSE(end_event1.isMember("tts"));
-  EXPECT_FALSE(end_event1.isMember("use_async_tts"));
+  EXPECT_FALSE(end_event1.HasMember("tts"));
+  EXPECT_FALSE(end_event1.HasMember("use_async_tts"));
 
-  Json::Value end_event3 = result["traceEvents"][4];
-  EXPECT_EQ(end_event3["ph"].asString(), "F");
-  EXPECT_EQ(end_event3["ts"].asInt64(), (kTimestamp3 + kDuration3) / 1000);
-  EXPECT_EQ(end_event3["pid"].asInt(), static_cast<int>(kProcessID));
-  EXPECT_EQ(end_event3["id2"]["local"].asString(), "0xec");
-  EXPECT_EQ(end_event3["cat"].asString(), kCategory);
-  EXPECT_EQ(end_event3["name"].asString(), kName3);
-  EXPECT_TRUE(end_event3["args"].isObject());
+  const auto& end_event3 = result["traceEvents"][4];
+  EXPECT_EQ(end_event3["ph"].AsString(), "F");
+  EXPECT_EQ(end_event3["ts"].AsInt64(), (kTimestamp3 + kDuration3) / 1000);
+  EXPECT_EQ(end_event3["pid"].AsInt(), static_cast<int>(kProcessID));
+  EXPECT_EQ(end_event3["id2"]["local"].AsString(), "0xec");
+  EXPECT_EQ(end_event3["cat"].AsString(), kCategory);
+  EXPECT_EQ(end_event3["name"].AsString(), kName3);
+  EXPECT_TRUE(end_event3["args"].IsObject());
   EXPECT_EQ(end_event3["args"].size(), 0u);
-  EXPECT_FALSE(end_event3.isMember("tts"));
-  EXPECT_FALSE(end_event3.isMember("use_async_tts"));
+  EXPECT_FALSE(end_event3.HasMember("tts"));
+  EXPECT_FALSE(end_event3.HasMember("use_async_tts"));
 }
 
 TEST_F(ExportJsonTest, AsyncEventWithThreadTimestamp) {
@@ -1299,7 +1366,7 @@ TEST_F(ExportJsonTest, AsyncEventWithThreadTimestamp) {
 
   auto* slices = context_.storage->mutable_slice_table();
   auto id_and_row =
-      slices->Insert({kTimestamp, kDuration, track, cat_id, name_id, 0, 0, 0});
+      slices->Insert({kTimestamp, kDuration, track, cat_id, name_id, 0});
   StringId legacy_source_id_key =
       context_.storage->InternString("legacy_trace_source_id");
   GlobalArgsTracker::Arg source_id_arg;
@@ -1318,29 +1385,29 @@ TEST_F(ExportJsonTest, AsyncEventWithThreadTimestamp) {
 
   EXPECT_TRUE(status.ok());
 
-  Json::Value result = ToJsonValue(ReadFile(output));
+  Dom result = ToJsonValue(ReadFile(output));
   EXPECT_EQ(result["traceEvents"].size(), 2u);
 
-  Json::Value begin_event = result["traceEvents"][0];
-  EXPECT_EQ(begin_event["ph"].asString(), "b");
-  EXPECT_EQ(begin_event["ts"].asInt64(), kTimestamp / 1000);
-  EXPECT_EQ(begin_event["tts"].asInt64(), kThreadTimestamp / 1000);
-  EXPECT_EQ(begin_event["use_async_tts"].asInt(), 1);
-  EXPECT_EQ(begin_event["pid"].asInt(), static_cast<int>(kProcessID));
-  EXPECT_EQ(begin_event["id2"]["local"].asString(), "0xeb");
-  EXPECT_EQ(begin_event["cat"].asString(), kCategory);
-  EXPECT_EQ(begin_event["name"].asString(), kName);
+  const auto& begin_event = result["traceEvents"][0];
+  EXPECT_EQ(begin_event["ph"].AsString(), "b");
+  EXPECT_EQ(begin_event["ts"].AsInt64(), kTimestamp / 1000);
+  EXPECT_EQ(begin_event["tts"].AsInt64(), kThreadTimestamp / 1000);
+  EXPECT_EQ(begin_event["use_async_tts"].AsInt(), 1);
+  EXPECT_EQ(begin_event["pid"].AsInt(), static_cast<int>(kProcessID));
+  EXPECT_EQ(begin_event["id2"]["local"].AsString(), "0xeb");
+  EXPECT_EQ(begin_event["cat"].AsString(), kCategory);
+  EXPECT_EQ(begin_event["name"].AsString(), kName);
 
-  Json::Value end_event = result["traceEvents"][1];
-  EXPECT_EQ(end_event["ph"].asString(), "e");
-  EXPECT_EQ(end_event["ts"].asInt64(), (kTimestamp + kDuration) / 1000);
-  EXPECT_EQ(end_event["tts"].asInt64(),
+  const auto& end_event = result["traceEvents"][1];
+  EXPECT_EQ(end_event["ph"].AsString(), "e");
+  EXPECT_EQ(end_event["ts"].AsInt64(), (kTimestamp + kDuration) / 1000);
+  EXPECT_EQ(end_event["tts"].AsInt64(),
             (kThreadTimestamp + kThreadDuration) / 1000);
-  EXPECT_EQ(end_event["use_async_tts"].asInt(), 1);
-  EXPECT_EQ(end_event["pid"].asInt(), static_cast<int>(kProcessID));
-  EXPECT_EQ(end_event["id2"]["local"].asString(), "0xeb");
-  EXPECT_EQ(end_event["cat"].asString(), kCategory);
-  EXPECT_EQ(end_event["name"].asString(), kName);
+  EXPECT_EQ(end_event["use_async_tts"].AsInt(), 1);
+  EXPECT_EQ(end_event["pid"].AsInt(), static_cast<int>(kProcessID));
+  EXPECT_EQ(end_event["id2"]["local"].AsString(), "0xeb");
+  EXPECT_EQ(end_event["cat"].AsString(), kCategory);
+  EXPECT_EQ(end_event["name"].AsString(), kName);
 }
 
 TEST_F(ExportJsonTest, UnfinishedAsyncEvent) {
@@ -1362,7 +1429,7 @@ TEST_F(ExportJsonTest, UnfinishedAsyncEvent) {
       /*source_scope=*/kNullStringId, TrackCompressor::AsyncSliceType::kBegin);
 
   auto slice_id_and_row = context_.storage->mutable_slice_table()->Insert(
-      {kTimestamp, kDuration, track, cat_id, name_id, 0, 0, 0});
+      {kTimestamp, kDuration, track, cat_id, name_id, 0});
   StringId legacy_source_id_key =
       context_.storage->InternString("legacy_trace_source_id");
   GlobalArgsTracker::Arg source_id_arg;
@@ -1381,18 +1448,18 @@ TEST_F(ExportJsonTest, UnfinishedAsyncEvent) {
 
   EXPECT_TRUE(status.ok());
 
-  Json::Value result = ToJsonValue(ReadFile(output));
+  Dom result = ToJsonValue(ReadFile(output));
   EXPECT_EQ(result["traceEvents"].size(), 1u);
 
-  Json::Value begin_event = result["traceEvents"][0];
-  EXPECT_EQ(begin_event["ph"].asString(), "b");
-  EXPECT_EQ(begin_event["ts"].asInt64(), kTimestamp / 1000);
-  EXPECT_EQ(begin_event["tts"].asInt64(), kThreadTimestamp / 1000);
-  EXPECT_EQ(begin_event["use_async_tts"].asInt(), 1);
-  EXPECT_EQ(begin_event["pid"].asInt(), static_cast<int>(kProcessID));
-  EXPECT_EQ(begin_event["id2"]["local"].asString(), "0xeb");
-  EXPECT_EQ(begin_event["cat"].asString(), kCategory);
-  EXPECT_EQ(begin_event["name"].asString(), kName);
+  const auto& begin_event = result["traceEvents"][0];
+  EXPECT_EQ(begin_event["ph"].AsString(), "b");
+  EXPECT_EQ(begin_event["ts"].AsInt64(), kTimestamp / 1000);
+  EXPECT_EQ(begin_event["tts"].AsInt64(), kThreadTimestamp / 1000);
+  EXPECT_EQ(begin_event["use_async_tts"].AsInt(), 1);
+  EXPECT_EQ(begin_event["pid"].AsInt(), static_cast<int>(kProcessID));
+  EXPECT_EQ(begin_event["id2"]["local"].AsString(), "0xeb");
+  EXPECT_EQ(begin_event["cat"].AsString(), kCategory);
+  EXPECT_EQ(begin_event["name"].AsString(), kName);
 }
 
 TEST_F(ExportJsonTest, AsyncInstantEvent) {
@@ -1414,7 +1481,7 @@ TEST_F(ExportJsonTest, AsyncInstantEvent) {
       TrackCompressor::AsyncSliceType::kInstant);
 
   context_.storage->mutable_slice_table()->Insert(
-      {kTimestamp, 0, track, cat_id, name_id, 0, 0, 0});
+      {kTimestamp, 0, track, cat_id, name_id, 0});
   StringId arg_key_id =
       context_.storage->InternString(base::StringView("arg_name"));
   GlobalArgsTracker::Arg arg;
@@ -1438,17 +1505,17 @@ TEST_F(ExportJsonTest, AsyncInstantEvent) {
 
   EXPECT_TRUE(status.ok());
 
-  Json::Value result = ToJsonValue(ReadFile(output));
+  Dom result = ToJsonValue(ReadFile(output));
   EXPECT_EQ(result["traceEvents"].size(), 1u);
 
-  Json::Value event = result["traceEvents"][0];
-  EXPECT_EQ(event["ph"].asString(), "n");
-  EXPECT_EQ(event["ts"].asInt64(), kTimestamp / 1000);
-  EXPECT_EQ(event["pid"].asInt(), static_cast<int>(kProcessID));
-  EXPECT_EQ(event["id2"]["local"].asString(), "0xeb");
-  EXPECT_EQ(event["cat"].asString(), kCategory);
-  EXPECT_EQ(event["name"].asString(), kName);
-  EXPECT_EQ(event["args"][kArgName].asInt(), kArgValue);
+  const auto& event = result["traceEvents"][0];
+  EXPECT_EQ(event["ph"].AsString(), "n");
+  EXPECT_EQ(event["ts"].AsInt64(), kTimestamp / 1000);
+  EXPECT_EQ(event["pid"].AsInt(), static_cast<int>(kProcessID));
+  EXPECT_EQ(event["id2"]["local"].AsString(), "0xeb");
+  EXPECT_EQ(event["cat"].AsString(), kCategory);
+  EXPECT_EQ(event["name"].AsString(), kName);
+  EXPECT_EQ(event["args"][kArgName].AsInt(), kArgValue);
 }
 
 TEST_F(ExportJsonTest, RawEvent) {
@@ -1523,24 +1590,24 @@ TEST_F(ExportJsonTest, RawEvent) {
 
   EXPECT_TRUE(status.ok());
 
-  Json::Value result = ToJsonValue(ReadFile(output));
+  Dom result = ToJsonValue(ReadFile(output));
   EXPECT_EQ(result["traceEvents"].size(), 1u);
 
-  Json::Value event = result["traceEvents"][0];
-  EXPECT_EQ(event["ph"].asString(), kPhase);
-  EXPECT_EQ(event["ts"].asInt64(), kTimestamp / 1000);
-  EXPECT_EQ(event["dur"].asInt64(), kDuration / 1000);
-  EXPECT_EQ(event["tts"].asInt64(), kThreadTimestamp / 1000);
-  EXPECT_EQ(event["tdur"].asInt64(), kThreadDuration / 1000);
-  EXPECT_EQ(event["ticount"].asInt64(), kThreadInstructionCount);
-  EXPECT_EQ(event["tidelta"].asInt64(), kThreadInstructionDelta);
-  EXPECT_EQ(event["tid"].asInt(), static_cast<int>(kThreadID));
-  EXPECT_EQ(event["cat"].asString(), kCategory);
-  EXPECT_EQ(event["name"].asString(), kName);
-  EXPECT_EQ(event["use_async_tts"].asInt(), 1);
-  EXPECT_EQ(event["id2"]["global"].asString(), "0xaaffaaffaaffaaff");
-  EXPECT_EQ(event["scope"].asString(), kIdScope);
-  EXPECT_EQ(event["args"][kArgName].asInt(), kArgValue);
+  const auto& event = result["traceEvents"][0];
+  EXPECT_EQ(event["ph"].AsString(), kPhase);
+  EXPECT_EQ(event["ts"].AsInt64(), kTimestamp / 1000);
+  EXPECT_EQ(event["dur"].AsInt64(), kDuration / 1000);
+  EXPECT_EQ(event["tts"].AsInt64(), kThreadTimestamp / 1000);
+  EXPECT_EQ(event["tdur"].AsInt64(), kThreadDuration / 1000);
+  EXPECT_EQ(event["ticount"].AsInt64(), kThreadInstructionCount);
+  EXPECT_EQ(event["tidelta"].AsInt64(), kThreadInstructionDelta);
+  EXPECT_EQ(event["tid"].AsInt(), static_cast<int>(kThreadID));
+  EXPECT_EQ(event["cat"].AsString(), kCategory);
+  EXPECT_EQ(event["name"].AsString(), kName);
+  EXPECT_EQ(event["use_async_tts"].AsInt(), 1);
+  EXPECT_EQ(event["id2"]["global"].AsString(), "0xaaffaaffaaffaaff");
+  EXPECT_EQ(event["scope"].AsString(), kIdScope);
+  EXPECT_EQ(event["args"][kArgName].AsInt(), kArgValue);
 }
 
 TEST_F(ExportJsonTest, LegacyRawEvents) {
@@ -1580,122 +1647,12 @@ TEST_F(ExportJsonTest, LegacyRawEvents) {
 
   EXPECT_TRUE(status.ok());
 
-  Json::Value result = ToJsonValue(ReadFile(output));
+  Dom result = ToJsonValue(ReadFile(output));
 
   EXPECT_EQ(result["traceEvents"].size(), 2u);
-  EXPECT_EQ(result["traceEvents"][0]["user"].asInt(), 1);
-  EXPECT_EQ(result["traceEvents"][1]["user"].asInt(), 2);
-  EXPECT_EQ(result["systemTraceEvents"].asString(), kLegacyFtraceData);
-}
-
-TEST_F(ExportJsonTest, CpuProfileEvent) {
-  const uint32_t kProcessID = 100;
-  const uint32_t kThreadID = 200;
-  const int64_t kTimestamp = 10000000;
-  const int32_t kProcessPriority = 42;
-
-  TraceStorage* storage = context_.storage.get();
-
-  UniqueTid utid = context_.process_tracker->GetOrCreateThread(kThreadID);
-  UniquePid upid = context_.process_tracker->GetOrCreateProcess(kProcessID);
-
-  auto& tt = *context_.storage->mutable_thread_table();
-  tt[utid].set_upid(upid);
-
-  auto* mappings = storage->mutable_stack_profile_mapping_table();
-  auto& frames = *storage->mutable_stack_profile_frame_table();
-  auto* callsites = storage->mutable_stack_profile_callsite_table();
-
-  auto module_1 =
-      mappings->Insert({storage->InternString("foo_module_id"), 0, 0, 0, 0, 0,
-                        storage->InternString("foo_module_name")});
-
-  auto module_2 =
-      mappings->Insert({storage->InternString("bar_module_id"), 0, 0, 0, 0, 0,
-                        storage->InternString("bar_module_name")});
-
-  // TODO(140860736): Once we support null values for
-  // stack_profile_frame.symbol_set_id remove this hack
-  storage->mutable_symbol_table()->Insert({0, kNullStringId, kNullStringId, 0});
-
-  auto frame_1 = frames.Insert({/*in_name=*/kNullStringId, module_1.id, 0x42});
-
-  uint32_t symbol_set_id = storage->symbol_table().row_count();
-  storage->mutable_symbol_table()->Insert(
-      {symbol_set_id, storage->InternString("foo_func"),
-       storage->InternString("foo_file"), 66});
-  frames[frame_1.row].set_symbol_set_id(symbol_set_id);
-
-  auto frame_2 =
-      frames.Insert({/*in_name=*/kNullStringId, module_2.id, 0x4242});
-
-  symbol_set_id = storage->symbol_table().row_count();
-  storage->mutable_symbol_table()->Insert(
-      {symbol_set_id, storage->InternString("bar_func"),
-       storage->InternString("bar_file"), 77});
-  frames[frame_2.row].set_symbol_set_id(symbol_set_id);
-
-  auto frame_callsite_1 = callsites->Insert({0, std::nullopt, frame_1.id});
-
-  auto frame_callsite_2 =
-      callsites->Insert({1, frame_callsite_1.id, frame_2.id});
-
-  storage->mutable_cpu_profile_stack_sample_table()->Insert(
-      {kTimestamp, frame_callsite_2.id, utid, kProcessPriority});
-
-  storage->mutable_cpu_profile_stack_sample_table()->Insert(
-      {kTimestamp + 10000, frame_callsite_1.id, utid, kProcessPriority});
-
-  storage->mutable_cpu_profile_stack_sample_table()->Insert(
-      {kTimestamp + 20000, frame_callsite_1.id, utid, kProcessPriority});
-
-  base::TempFile temp_file = base::TempFile::Create();
-  FILE* output = fopen(temp_file.path().c_str(), "w+e");
-  base::Status status = ExportJson(storage, output);
-
-  EXPECT_TRUE(status.ok());
-
-  Json::Value result = ToJsonValue(ReadFile(output));
-
-  // The first sample should generate only a single instant event;
-  // the two following samples should also generate an additional [b, e] pair
-  // (the async duration event).
-  EXPECT_EQ(result["traceEvents"].size(), 5u);
-  Json::Value event = result["traceEvents"][0];
-  EXPECT_EQ(event["ph"].asString(), "n");
-  EXPECT_EQ(event["id"].asString(), "0x1");
-  EXPECT_EQ(event["ts"].asInt64(), kTimestamp / 1000);
-  EXPECT_EQ(event["tid"].asInt(), static_cast<int>(kThreadID));
-  EXPECT_EQ(event["cat"].asString(), "disabled-by-default-cpu_profiler");
-  EXPECT_EQ(event["name"].asString(), "StackCpuSampling");
-  EXPECT_EQ(event["s"].asString(), "t");
-  EXPECT_EQ(event["args"]["frames"].asString(),
-            "foo_func - foo_module_name [foo_module_id]\nbar_func - "
-            "bar_module_name [bar_module_id]\n");
-  EXPECT_EQ(event["args"]["process_priority"].asInt(), kProcessPriority);
-
-  event = result["traceEvents"][1];
-  EXPECT_EQ(event["ph"].asString(), "n");
-  EXPECT_EQ(event["id"].asString(), "0x2");
-  EXPECT_EQ(event["ts"].asInt64(), (kTimestamp + 10000) / 1000);
-
-  event = result["traceEvents"][2];
-  EXPECT_EQ(event["ph"].asString(), "n");
-  EXPECT_EQ(event["id"].asString(), "0x2");
-  EXPECT_EQ(event["ts"].asInt64(), (kTimestamp + 20000) / 1000);
-  Json::String second_callstack_ = event["args"]["frames"].asString();
-  EXPECT_EQ(second_callstack_, "foo_func - foo_module_name [foo_module_id]\n");
-
-  event = result["traceEvents"][3];
-  EXPECT_EQ(event["ph"].asString(), "b");
-  EXPECT_EQ(event["id"].asString(), "0x2");
-  EXPECT_EQ(event["ts"].asInt64(), (kTimestamp + 10000) / 1000 - 1);
-  EXPECT_EQ(event["args"]["frames"].asString(), second_callstack_);
-
-  event = result["traceEvents"][4];
-  EXPECT_EQ(event["ph"].asString(), "e");
-  EXPECT_EQ(event["id"].asString(), "0x2");
-  EXPECT_EQ(event["ts"].asInt64(), (kTimestamp + 20000) / 1000);
+  EXPECT_EQ(result["traceEvents"][0]["user"].AsInt(), 1);
+  EXPECT_EQ(result["traceEvents"][1]["user"].AsInt(), 2);
+  EXPECT_EQ(result["systemTraceEvents"].AsString(), kLegacyFtraceData);
 }
 
 TEST_F(ExportJsonTest, ArgumentFilter) {
@@ -1716,7 +1673,7 @@ TEST_F(ExportJsonTest, ArgumentFilter) {
   {
     ArgsTracker args_tracker(&context_);
     for (auto& name_id : name_ids) {
-      auto id = slices->Insert({0, 0, track, cat_id, name_id, 0, 0, 0}).id;
+      auto id = slices->Insert({0, 0, track, cat_id, name_id, 0}).id;
       slice_inserters.emplace_back(args_tracker.AddArgsTo(id));
     }
 
@@ -1748,24 +1705,24 @@ TEST_F(ExportJsonTest, ArgumentFilter) {
     return true;
   };
 
-  Json::Value result = ToJsonValue(ToJson(arg_filter));
+  Dom result = ToJsonValue(ToJson(arg_filter));
 
   EXPECT_EQ(result["traceEvents"].size(), 3u);
 
-  EXPECT_EQ(result["traceEvents"][0]["cat"].asString(), "cat");
-  EXPECT_EQ(result["traceEvents"][0]["name"].asString(), "name1");
-  EXPECT_EQ(result["traceEvents"][0]["args"].asString(), "__stripped__");
+  EXPECT_EQ(result["traceEvents"][0]["cat"].AsString(), "cat");
+  EXPECT_EQ(result["traceEvents"][0]["name"].AsString(), "name1");
+  EXPECT_EQ(result["traceEvents"][0]["args"].AsString(), "__stripped__");
 
-  EXPECT_EQ(result["traceEvents"][1]["cat"].asString(), "cat");
-  EXPECT_EQ(result["traceEvents"][1]["name"].asString(), "name2");
-  EXPECT_EQ(result["traceEvents"][1]["args"]["arg1"].asInt(), 5);
-  EXPECT_EQ(result["traceEvents"][1]["args"]["arg2"].asString(),
+  EXPECT_EQ(result["traceEvents"][1]["cat"].AsString(), "cat");
+  EXPECT_EQ(result["traceEvents"][1]["name"].AsString(), "name2");
+  EXPECT_EQ(result["traceEvents"][1]["args"]["arg1"].AsInt(), 5);
+  EXPECT_EQ(result["traceEvents"][1]["args"]["arg2"].AsString(),
             "__stripped__");
 
-  EXPECT_EQ(result["traceEvents"][2]["cat"].asString(), "cat");
-  EXPECT_EQ(result["traceEvents"][2]["name"].asString(), "name3");
-  EXPECT_EQ(result["traceEvents"][2]["args"]["arg1"].asInt(), 5);
-  EXPECT_EQ(result["traceEvents"][2]["args"]["arg2"].asString(), "val");
+  EXPECT_EQ(result["traceEvents"][2]["cat"].AsString(), "cat");
+  EXPECT_EQ(result["traceEvents"][2]["name"].AsString(), "name3");
+  EXPECT_EQ(result["traceEvents"][2]["args"]["arg1"].AsInt(), 5);
+  EXPECT_EQ(result["traceEvents"][2]["args"]["arg2"].AsString(), "val");
 }
 
 TEST_F(ExportJsonTest, MetadataFilter) {
@@ -1796,13 +1753,13 @@ TEST_F(ExportJsonTest, MetadataFilter) {
     return strcmp(metadata_name, "name1") == 0;
   };
 
-  Json::Value result = ToJsonValue(ToJson(nullptr, metadata_filter));
+  Dom result = ToJsonValue(ToJson(nullptr, metadata_filter));
 
-  EXPECT_TRUE(result.isMember("metadata"));
-  Json::Value metadata = result["metadata"];
+  EXPECT_TRUE(result.HasMember("metadata"));
+  const auto& metadata = result["metadata"];
 
-  EXPECT_EQ(metadata[kName1].asString(), kValue1);
-  EXPECT_EQ(metadata[kName2].asString(), "__stripped__");
+  EXPECT_EQ(metadata[kName1].AsString(), kValue1);
+  EXPECT_EQ(metadata[kName2].AsString(), "__stripped__");
 }
 
 TEST_F(ExportJsonTest, LabelFilter) {
@@ -1820,32 +1777,31 @@ TEST_F(ExportJsonTest, LabelFilter) {
   StringId name_id = context_.storage->InternString(base::StringView(kName));
 
   context_.storage->mutable_slice_table()->Insert(
-      {kTimestamp1, kDuration, track, cat_id, name_id, 0, 0, 0});
+      {kTimestamp1, kDuration, track, cat_id, name_id, 0});
   context_.storage->mutable_slice_table()->Insert(
-      {kTimestamp2, kDuration, track, cat_id, name_id, 0, 0, 0});
+      {kTimestamp2, kDuration, track, cat_id, name_id, 0});
 
   auto label_filter = [](const char* label_name) {
     return strcmp(label_name, "traceEvents") == 0;
   };
 
-  Json::Value result =
-      ToJsonValue("[" + ToJson(nullptr, nullptr, label_filter) + "]");
+  Dom result = ToJsonValue("[" + ToJson(nullptr, nullptr, label_filter) + "]");
 
-  EXPECT_TRUE(result.isArray());
+  EXPECT_TRUE(result.IsArray());
   EXPECT_EQ(result.size(), 2u);
 
-  EXPECT_EQ(result[0]["ph"].asString(), "X");
-  EXPECT_EQ(result[0]["ts"].asInt64(), kTimestamp1 / 1000);
-  EXPECT_EQ(result[0]["dur"].asInt64(), kDuration / 1000);
-  EXPECT_EQ(result[0]["tid"].asInt(), static_cast<int>(kThreadID));
-  EXPECT_EQ(result[0]["cat"].asString(), kCategory);
-  EXPECT_EQ(result[0]["name"].asString(), kName);
-  EXPECT_EQ(result[1]["ph"].asString(), "X");
-  EXPECT_EQ(result[1]["ts"].asInt64(), kTimestamp2 / 1000);
-  EXPECT_EQ(result[1]["dur"].asInt64(), kDuration / 1000);
-  EXPECT_EQ(result[1]["tid"].asInt(), static_cast<int>(kThreadID));
-  EXPECT_EQ(result[1]["cat"].asString(), kCategory);
-  EXPECT_EQ(result[1]["name"].asString(), kName);
+  EXPECT_EQ(result[0]["ph"].AsString(), "X");
+  EXPECT_EQ(result[0]["ts"].AsInt64(), kTimestamp1 / 1000);
+  EXPECT_EQ(result[0]["dur"].AsInt64(), kDuration / 1000);
+  EXPECT_EQ(result[0]["tid"].AsInt(), static_cast<int>(kThreadID));
+  EXPECT_EQ(result[0]["cat"].AsString(), kCategory);
+  EXPECT_EQ(result[0]["name"].AsString(), kName);
+  EXPECT_EQ(result[1]["ph"].AsString(), "X");
+  EXPECT_EQ(result[1]["ts"].AsInt64(), kTimestamp2 / 1000);
+  EXPECT_EQ(result[1]["dur"].AsInt64(), kDuration / 1000);
+  EXPECT_EQ(result[1]["tid"].AsInt(), static_cast<int>(kThreadID));
+  EXPECT_EQ(result[1]["cat"].AsString(), kCategory);
+  EXPECT_EQ(result[1]["name"].AsString(), kName);
 }
 
 TEST_F(ExportJsonTest, MemorySnapshotOsDumpEvent) {
@@ -1898,17 +1854,35 @@ TEST_F(ExportJsonTest, MemorySnapshotOsDumpEvent) {
       context_.storage->InternString("is_peak_rss_resettable");
   {
     ArgsTracker args_tracker(&context_);
-    args_tracker.AddArgsTo(upid).AddArg(
+    args_tracker.AddArgsToProcess(upid).AddArg(
         is_peak_rss_resettable_id, Variadic::Boolean(kIsPeakRssResettable));
   }
 
   context_.storage->mutable_profiler_smaps_table()->Insert(
-      {upid, kTimestamp, kNullStringId, kSizeKb, kPrivateDirtyKb, kSwapKb,
-       context_.storage->InternString(kFileName), kStartAddress,
-       kModuleTimestamp, context_.storage->InternString(kModuleDebugid),
-       context_.storage->InternString(kModuleDebugPath), kProtectionFlags,
-       kPrivateCleanResidentKb, kSharedDirtyResidentKb, kSharedCleanResidentKb,
-       0, kProportionalResidentKb});
+      {upid,
+       kTimestamp,
+       kNullStringId,
+       /*path_trimmed=*/kNullStringId,
+       /*aggregate_count=*/0u,
+       /*is_deleted=*/0u,
+       kSizeKb,
+       kPrivateDirtyKb,
+       kSwapKb,
+       context_.storage->InternString(kFileName),
+       kStartAddress,
+       kModuleTimestamp,
+       context_.storage->InternString(kModuleDebugid),
+       context_.storage->InternString(kModuleDebugPath),
+       kProtectionFlags,
+       kPrivateCleanResidentKb,
+       kSharedDirtyResidentKb,
+       kSharedCleanResidentKb,
+       0,
+       kProportionalResidentKb,
+       /*rss_kb=*/0,
+       /*anonymous_kb=*/0,
+       /*pss_dirty_kb=*/0,
+       /*swap_pss_kb=*/0});
 
   base::TempFile temp_file = base::TempFile::Create();
   FILE* output = fopen(temp_file.path().c_str(), "w+e");
@@ -1916,63 +1890,63 @@ TEST_F(ExportJsonTest, MemorySnapshotOsDumpEvent) {
 
   EXPECT_TRUE(status.ok());
 
-  Json::Value result = ToJsonValue(ReadFile(output));
+  Dom result = ToJsonValue(ReadFile(output));
   EXPECT_EQ(result["traceEvents"].size(), 1u);
 
-  Json::Value event = result["traceEvents"][0];
-  EXPECT_EQ(event["ph"].asString(), "v");
-  EXPECT_EQ(event["cat"].asString(), "disabled-by-default-memory-infra");
-  EXPECT_EQ(event["id"].asString(), base::Uint64ToHexString(snapshot_id.value));
-  EXPECT_EQ(event["ts"].asInt64(), kTimestamp / 1000);
-  EXPECT_EQ(event["name"].asString(), "periodic_interval");
-  EXPECT_EQ(event["pid"].asUInt(), kProcessID);
-  EXPECT_EQ(event["tid"].asInt(), -1);
+  const auto& event = result["traceEvents"][0];
+  EXPECT_EQ(event["ph"].AsString(), "v");
+  EXPECT_EQ(event["cat"].AsString(), "disabled-by-default-memory-infra");
+  EXPECT_EQ(event["id"].AsString(), base::Uint64ToHexString(snapshot_id.value));
+  EXPECT_EQ(event["ts"].AsInt64(), kTimestamp / 1000);
+  EXPECT_EQ(event["name"].AsString(), "periodic_interval");
+  EXPECT_EQ(event["pid"].AsUint(), kProcessID);
+  EXPECT_EQ(event["tid"].AsInt(), -1);
 
-  EXPECT_TRUE(event["args"].isObject());
-  EXPECT_EQ(event["args"]["dumps"]["level_of_detail"].asString(),
+  EXPECT_TRUE(event["args"].IsObject());
+  EXPECT_EQ(event["args"]["dumps"]["level_of_detail"].AsString(),
             kLevelOfDetail);
 
   EXPECT_EQ(event["args"]["dumps"]["process_totals"]["peak_resident_set_size"]
-                .asString(),
+                .AsString(),
             base::Uint64ToHexStringNoPrefix(
                 static_cast<uint64_t>(kPeakResidentSetSize)));
   EXPECT_EQ(event["args"]["dumps"]["process_totals"]["private_footprint_bytes"]
-                .asString(),
+                .AsString(),
             base::Uint64ToHexStringNoPrefix(
                 static_cast<uint64_t>(kPrivateFootprintBytes)));
   EXPECT_EQ(event["args"]["dumps"]["process_totals"]["is_peak_rss_resettable"]
-                .asBool(),
+                .AsBool(),
             kIsPeakRssResettable);
 
-  EXPECT_TRUE(event["args"]["dumps"]["process_mmaps"]["vm_regions"].isArray());
+  EXPECT_TRUE(event["args"]["dumps"]["process_mmaps"]["vm_regions"].IsArray());
   EXPECT_EQ(event["args"]["dumps"]["process_mmaps"]["vm_regions"].size(), 1u);
-  Json::Value region = event["args"]["dumps"]["process_mmaps"]["vm_regions"][0];
-  EXPECT_EQ(region["mf"].asString(), kFileName);
-  EXPECT_EQ(region["pf"].asInt64(), kProtectionFlags);
-  EXPECT_EQ(region["sa"].asString(), base::Uint64ToHexStringNoPrefix(
+  const auto& region = event["args"]["dumps"]["process_mmaps"]["vm_regions"][0];
+  EXPECT_EQ(region["mf"].AsString(), kFileName);
+  EXPECT_EQ(region["pf"].AsInt64(), kProtectionFlags);
+  EXPECT_EQ(region["sa"].AsString(), base::Uint64ToHexStringNoPrefix(
                                          static_cast<uint64_t>(kStartAddress)));
   EXPECT_EQ(
-      region["sz"].asString(),
+      region["sz"].AsString(),
       base::Uint64ToHexStringNoPrefix(static_cast<uint64_t>(kSizeKb * 1024)));
-  EXPECT_EQ(region["id"].asString(), kModuleDebugid);
-  EXPECT_EQ(region["df"].asString(), kModuleDebugPath);
-  EXPECT_EQ(region["bs"]["pc"].asString(),
+  EXPECT_EQ(region["id"].AsString(), kModuleDebugid);
+  EXPECT_EQ(region["df"].AsString(), kModuleDebugPath);
+  EXPECT_EQ(region["bs"]["pc"].AsString(),
             base::Uint64ToHexStringNoPrefix(
                 static_cast<uint64_t>(kPrivateCleanResidentKb * 1024)));
-  EXPECT_EQ(region["bs"]["pd"].asString(),
+  EXPECT_EQ(region["bs"]["pd"].AsString(),
             base::Uint64ToHexStringNoPrefix(
                 static_cast<uint64_t>(kPrivateDirtyKb * 1024)));
-  EXPECT_EQ(region["bs"]["pss"].asString(),
+  EXPECT_EQ(region["bs"]["pss"].AsString(),
             base::Uint64ToHexStringNoPrefix(
                 static_cast<uint64_t>(kProportionalResidentKb * 1024)));
-  EXPECT_EQ(region["bs"]["sc"].asString(),
+  EXPECT_EQ(region["bs"]["sc"].AsString(),
             base::Uint64ToHexStringNoPrefix(
                 static_cast<uint64_t>(kSharedCleanResidentKb * 1024)));
-  EXPECT_EQ(region["bs"]["sd"].asString(),
+  EXPECT_EQ(region["bs"]["sd"].AsString(),
             base::Uint64ToHexStringNoPrefix(
                 static_cast<uint64_t>(kSharedDirtyResidentKb * 1024)));
   EXPECT_EQ(
-      region["bs"]["sw"].asString(),
+      region["bs"]["sw"].AsString(),
       base::Uint64ToHexStringNoPrefix(static_cast<uint64_t>(kSwapKb * 1024)));
 }
 
@@ -2048,67 +2022,67 @@ TEST_F(ExportJsonTest, MemorySnapshotChromeDumpEvent) {
 
   EXPECT_TRUE(status.ok());
 
-  Json::Value result = ToJsonValue(ReadFile(output));
+  Dom result = ToJsonValue(ReadFile(output));
   EXPECT_EQ(result["traceEvents"].size(), 1u);
 
-  Json::Value event = result["traceEvents"][0];
-  EXPECT_EQ(event["ph"].asString(), "v");
-  EXPECT_EQ(event["cat"].asString(), "disabled-by-default-memory-infra");
-  EXPECT_EQ(event["id"].asString(), base::Uint64ToHexString(snapshot_id.value));
-  EXPECT_EQ(event["ts"].asInt64(), kTimestamp / 1000);
-  EXPECT_EQ(event["name"].asString(), "periodic_interval");
-  EXPECT_EQ(event["pid"].asUInt(), kChromeProcessID);
-  EXPECT_EQ(event["tid"].asInt(), -1);
+  const auto& event = result["traceEvents"][0];
+  EXPECT_EQ(event["ph"].AsString(), "v");
+  EXPECT_EQ(event["cat"].AsString(), "disabled-by-default-memory-infra");
+  EXPECT_EQ(event["id"].AsString(), base::Uint64ToHexString(snapshot_id.value));
+  EXPECT_EQ(event["ts"].AsInt64(), kTimestamp / 1000);
+  EXPECT_EQ(event["name"].AsString(), "periodic_interval");
+  EXPECT_EQ(event["pid"].AsUint(), kChromeProcessID);
+  EXPECT_EQ(event["tid"].AsInt(), -1);
 
-  EXPECT_TRUE(event["args"].isObject());
-  EXPECT_EQ(event["args"]["dumps"]["level_of_detail"].asString(),
+  EXPECT_TRUE(event["args"].IsObject());
+  EXPECT_EQ(event["args"]["dumps"]["level_of_detail"].AsString(),
             kLevelOfDetail);
 
   EXPECT_EQ(event["args"]["dumps"]["allocators"].size(), 2u);
-  Json::Value node1 = event["args"]["dumps"]["allocators"][kPath1];
-  EXPECT_TRUE(node1.isObject());
+  const auto& node1 = event["args"]["dumps"]["allocators"][kPath1];
+  EXPECT_TRUE(node1.IsObject());
   EXPECT_EQ(
-      node1["guid"].asString(),
+      node1["guid"].AsString(),
       base::Uint64ToHexStringNoPrefix(static_cast<uint64_t>(node1_id.value)));
-  EXPECT_TRUE(node1["attrs"]["size"].isObject());
-  EXPECT_EQ(node1["attrs"]["size"]["value"].asString(),
+  EXPECT_TRUE(node1["attrs"]["size"].IsObject());
+  EXPECT_EQ(node1["attrs"]["size"]["value"].AsString(),
             base::Uint64ToHexStringNoPrefix(static_cast<uint64_t>(kSize)));
-  EXPECT_EQ(node1["attrs"]["size"]["type"].asString(), "scalar");
-  EXPECT_EQ(node1["attrs"]["size"]["units"].asString(), "bytes");
+  EXPECT_EQ(node1["attrs"]["size"]["type"].AsString(), "scalar");
+  EXPECT_EQ(node1["attrs"]["size"]["units"].AsString(), "bytes");
   EXPECT_EQ(
-      node1["attrs"]["effective_size"]["value"].asString(),
+      node1["attrs"]["effective_size"]["value"].AsString(),
       base::Uint64ToHexStringNoPrefix(static_cast<uint64_t>(kEffectiveSize)));
-  EXPECT_TRUE(node1["attrs"][kScalarAttrName].isObject());
+  EXPECT_TRUE(node1["attrs"][kScalarAttrName].IsObject());
   EXPECT_EQ(
-      node1["attrs"][kScalarAttrName]["value"].asString(),
+      node1["attrs"][kScalarAttrName]["value"].AsString(),
       base::Uint64ToHexStringNoPrefix(static_cast<uint64_t>(kScalarAttrValue)));
-  EXPECT_EQ(node1["attrs"][kScalarAttrName]["type"].asString(), "scalar");
-  EXPECT_EQ(node1["attrs"][kScalarAttrName]["units"].asString(),
+  EXPECT_EQ(node1["attrs"][kScalarAttrName]["type"].AsString(), "scalar");
+  EXPECT_EQ(node1["attrs"][kScalarAttrName]["units"].AsString(),
             kScalarAttrUnits);
-  EXPECT_TRUE(node1["attrs"][kStringAttrName].isObject());
-  EXPECT_EQ(node1["attrs"][kStringAttrName]["value"].asString(),
+  EXPECT_TRUE(node1["attrs"][kStringAttrName].IsObject());
+  EXPECT_EQ(node1["attrs"][kStringAttrName]["value"].AsString(),
             kStringAttrValue);
-  EXPECT_EQ(node1["attrs"][kStringAttrName]["type"].asString(), "string");
-  EXPECT_EQ(node1["attrs"][kStringAttrName]["units"].asString(), "");
+  EXPECT_EQ(node1["attrs"][kStringAttrName]["type"].AsString(), "string");
+  EXPECT_EQ(node1["attrs"][kStringAttrName]["units"].AsString(), "");
 
-  Json::Value node2 = event["args"]["dumps"]["allocators"][kPath2];
-  EXPECT_TRUE(node2.isObject());
+  const auto& node2 = event["args"]["dumps"]["allocators"][kPath2];
+  EXPECT_TRUE(node2.IsObject());
   EXPECT_EQ(
-      node2["guid"].asString(),
+      node2["guid"].AsString(),
       base::Uint64ToHexStringNoPrefix(static_cast<uint64_t>(node2_id.value)));
   EXPECT_TRUE(node2["attrs"].empty());
 
-  Json::Value graph = event["args"]["dumps"]["allocators_graph"];
-  EXPECT_TRUE(graph.isArray());
+  const auto& graph = event["args"]["dumps"]["allocators_graph"];
+  EXPECT_TRUE(graph.IsArray());
   EXPECT_EQ(graph.size(), 1u);
   EXPECT_EQ(
-      graph[0]["source"].asString(),
+      graph[0]["source"].AsString(),
       base::Uint64ToHexStringNoPrefix(static_cast<uint64_t>(node1_id.value)));
   EXPECT_EQ(
-      graph[0]["target"].asString(),
+      graph[0]["target"].AsString(),
       base::Uint64ToHexStringNoPrefix(static_cast<uint64_t>(node2_id.value)));
-  EXPECT_EQ(graph[0]["importance"].asUInt(), kImportance);
-  EXPECT_EQ(graph[0]["type"].asString(), "ownership");
+  EXPECT_EQ(graph[0]["importance"].AsUint(), kImportance);
+  EXPECT_EQ(graph[0]["type"].AsString(), "ownership");
 }
 
 }  // namespace

@@ -352,13 +352,14 @@ class PerfettoTable(TestSuite):
     return DiffTestBlueprint(
         trace=DataPath('example_android_trace_30s.pb'),
         query="""
-        CREATE PERFETTO INDEX foo ON __intrinsic_slice(track_id);
-        CREATE PERFETTO INDEX foo_name ON __intrinsic_slice(name);
+        CREATE PERFETTO TABLE slice_copy AS SELECT * FROM __intrinsic_slice;
+        CREATE PERFETTO INDEX foo ON slice_copy(track_id);
+        CREATE PERFETTO INDEX foo_name ON slice_copy(name);
 
         SELECT
           COUNT() FILTER (WHERE track_id > 10) AS track_idx,
           COUNT() FILTER (WHERE name > "g") AS name_idx
-        FROM __intrinsic_slice;
+        FROM slice_copy;
         """,
         out=Csv("""
         "track_idx","name_idx"
@@ -369,7 +370,8 @@ class PerfettoTable(TestSuite):
     return DiffTestBlueprint(
         trace=DataPath('example_android_trace_30s.pb'),
         query="""
-          CREATE PERFETTO INDEX foo ON __intrinsic_slice(track_id, name);
+          CREATE PERFETTO TABLE slice_copy AS SELECT * FROM __intrinsic_slice;
+          CREATE PERFETTO INDEX foo ON slice_copy(track_id, name);
 
           WITH
             ttid AS (
@@ -383,7 +385,7 @@ class PerfettoTable(TestSuite):
               SELECT
                 MIN(track_id) AS min_track_id,
                 MAX(name) AS min_name
-              FROM __intrinsic_slice
+              FROM slice_copy
               WHERE track_id = (SELECT id FROM ttid) AND name > "c"
             )
             SELECT
@@ -400,7 +402,8 @@ class PerfettoTable(TestSuite):
     return DiffTestBlueprint(
         trace=DataPath('example_android_trace_30s.pb'),
         query="""
-          CREATE PERFETTO INDEX idx ON __intrinsic_slice(track_id, name);
+          CREATE PERFETTO TABLE foo AS SELECT * FROM __intrinsic_slice;
+          CREATE PERFETTO INDEX idx ON foo(track_id, name);
           CREATE PERFETTO TABLE bar AS SELECT * FROM slice;
 
           WITH ttid AS (
@@ -417,7 +420,7 @@ class PerfettoTable(TestSuite):
           ) AS non_indexes_stats,
           (
             SELECT count()
-            FROM __intrinsic_slice
+            FROM foo
             WHERE track_id = (SELECT id FROM ttid) AND dur > 1000 AND name > "b"
           ) AS indexed_stats
         """,
@@ -430,8 +433,9 @@ class PerfettoTable(TestSuite):
     return DiffTestBlueprint(
         trace=DataPath('example_android_trace_30s.pb'),
         query="""
-          CREATE PERFETTO INDEX idx ON __intrinsic_slice(track_id, name);
-          CREATE OR REPLACE PERFETTO INDEX idx ON __intrinsic_slice(name);
+          CREATE PERFETTO TABLE slice_copy AS SELECT * FROM __intrinsic_slice;
+          CREATE PERFETTO INDEX idx ON slice_copy(track_id, name);
+          CREATE OR REPLACE PERFETTO INDEX idx ON slice_copy(name);
 
           WITH ttid AS (
             SELECT thread_track.id
@@ -441,7 +445,7 @@ class PerfettoTable(TestSuite):
             LIMIT 1
           )
           SELECT MAX(id)
-          FROM __intrinsic_slice
+          FROM slice_copy
           WHERE track_id = (SELECT id FROM ttid);
         """,
         out=Csv("""
@@ -453,8 +457,9 @@ class PerfettoTable(TestSuite):
     return DiffTestBlueprint(
         trace=DataPath('example_android_trace_30s.pb'),
         query="""
-        CREATE PERFETTO INDEX idx ON __intrinsic_slice(track_id, name);
-        DROP PERFETTO INDEX idx ON __intrinsic_slice;
+        CREATE PERFETTO TABLE slice_copy AS SELECT * FROM __intrinsic_slice;
+        CREATE PERFETTO INDEX idx ON slice_copy(track_id, name);
+        DROP PERFETTO INDEX idx ON slice_copy;
 
         WITH ttid AS (
           SELECT thread_track.id
@@ -463,7 +468,7 @@ class PerfettoTable(TestSuite):
           WHERE thread.name = 'android.bg'
           LIMIT 1
         )
-        SELECT MAX(id) FROM __intrinsic_slice
+        SELECT MAX(id) FROM slice_copy
         WHERE track_id = (SELECT id FROM ttid);
         """,
         out=Csv("""
@@ -622,10 +627,11 @@ class PerfettoTable(TestSuite):
         query="""
           SELECT key, int_value, real_value FROM __intrinsic_winscope_proto_to_args_with_defaults('__intrinsic_window_manager_shell_transition_protos') as tbl
           ORDER BY tbl.base64_proto_id, key
-          LIMIT 56
+          LIMIT 58
           """,
         out=Csv("""
           "key","int_value","real_value"
+          "changes","[NULL]","[NULL]"
           "create_time_ns",76799049027,"[NULL]"
           "finish_time_ns",0,"[NULL]"
           "finish_transaction_id",5604932321954,"[NULL]"
@@ -636,9 +642,9 @@ class PerfettoTable(TestSuite):
           "send_time_ns",76875395422,"[NULL]"
           "shell_abort_time_ns",0,"[NULL]"
           "start_transaction_id",5604932321952,"[NULL]"
-          "targets","[NULL]","[NULL]"
           "type",0,"[NULL]"
           "wm_abort_time_ns",0,"[NULL]"
+          "changes","[NULL]","[NULL]"
           "create_time_ns",77854865352,"[NULL]"
           "dispatch_time_ns",77899001013,"[NULL]"
           "finish_time_ns",78621610429,"[NULL]"
@@ -650,10 +656,19 @@ class PerfettoTable(TestSuite):
           "shell_abort_time_ns",0,"[NULL]"
           "start_transaction_id",5604932322158,"[NULL]"
           "starting_window_remove_time_ns",0,"[NULL]"
-          "targets","[NULL]","[NULL]"
           "type",0,"[NULL]"
           "wm_abort_time_ns",0,"[NULL]"
+          "changes[0].end_absolute_bounds","[NULL]","[NULL]"
+          "changes[0].end_display_id",0,"[NULL]"
+          "changes[0].end_rotation",0,"[NULL]"
+          "changes[0].flags",0,"[NULL]"
+          "changes[0].mode",0,"[NULL]"
+          "changes[0].start_absolute_bounds","[NULL]","[NULL]"
+          "changes[0].start_display_id",0,"[NULL]"
+          "changes[0].start_rotation",0,"[NULL]"
+          "changes[0].window_id",11,"[NULL]"
           "create_time_ns",82498121051,"[NULL]"
+          "dispatch_time_ns",0,"[NULL]"
           "finish_time_ns",0,"[NULL]"
           "finish_transaction_id",5604932322347,"[NULL]"
           "flags",0,"[NULL]"
@@ -664,24 +679,16 @@ class PerfettoTable(TestSuite):
           "shell_abort_time_ns",82536817537,"[NULL]"
           "start_transaction_id",5604932322346,"[NULL]"
           "starting_window_remove_time_ns",0,"[NULL]"
-          "targets[0].flags",0,"[NULL]"
-          "targets[0].mode",0,"[NULL]"
-          "targets[0].window_id",11,"[NULL]"
           "type",0,"[NULL]"
           "wm_abort_time_ns",0,"[NULL]"
+          "changes","[NULL]","[NULL]"
           "create_time_ns",76955664017,"[NULL]"
+          "dispatch_time_ns",0,"[NULL]"
           "finish_time_ns",0,"[NULL]"
           "finish_transaction_id",5604932322029,"[NULL]"
           "flags",0,"[NULL]"
           "merge_request_time_ns",0,"[NULL]"
           "send_time_ns",77277756832,"[NULL]"
-          "shell_abort_time_ns",0,"[NULL]"
-          "start_transaction_id",5604932322028,"[NULL]"
-          "starting_window_remove_time_ns",0,"[NULL]"
-          "targets","[NULL]","[NULL]"
-          "type",0,"[NULL]"
-          "wm_abort_time_ns",0,"[NULL]"
-          "starting_window_remove_time_ns",77706603918,"[NULL]"
           """))
 
   def test_winscope_proto_to_args_with_defaults_with_interned_strings(self):
@@ -693,17 +700,29 @@ class PerfettoTable(TestSuite):
           flat_key GLOB '*_iid'
           OR flat_key GLOB '*_name'
           OR flat_key GLOB '*view_id'
+          OR flat_key GLOB '*content_description'
+          OR flat_key GLOB '*text'
         ORDER BY base64_proto_id, key
+        LIMIT 17
         """,
         out=Csv("""
         "flat_key","key","int_value","string_value"
         "class_name","class_name","[NULL]","com.android.internal.policy.PhoneWindow@6cec234"
+        "content_description","content_description","[NULL]","STRING DE-INTERNING ERROR"
+        "content_description_iid","content_description_iid",0,"[NULL]"
+        "text","text","[NULL]","STRING DE-INTERNING ERROR"
+        "text_iid","text_iid",0,"[NULL]"
         "view_id","view_id","[NULL]","NO_ID"
         "class_name","class_name","[NULL]","com.android.internal.policy.DecorView"
+        "content_description","content_description","[NULL]","STRING DE-INTERNING ERROR"
+        "content_description_iid","content_description_iid",0,"[NULL]"
+        "text","text","[NULL]","STRING DE-INTERNING ERROR"
+        "text_iid","text_iid",0,"[NULL]"
         "view_id","view_id","[NULL]","STRING DE-INTERNING ERROR"
         "view_id_iid","view_id_iid",3,"[NULL]"
-        "class_name","class_name","[NULL]","STRING DE-INTERNING ERROR"
-        "class_name_iid","class_name_iid",3,"[NULL]"
+        "class_name","class_name","[NULL]","com.android.internal.policy.PhoneWindow@6cec234"
+        "content_description","content_description","[NULL]","Content Description 1"
+        "text","text","[NULL]","Text 1"
         "view_id","view_id","[NULL]","NO_ID"
         """))
 

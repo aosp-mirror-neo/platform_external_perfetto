@@ -22,11 +22,12 @@
 #include <functional>
 #include <list>
 #include <mutex>
-#include <regex>
 #include <string_view>
 #include <thread>
 #include <unordered_set>
 #include <vector>
+#include "perfetto/ext/base/flags.h"
+#include "perfetto/ext/base/regex.h"
 
 // We also want to test legacy trace events.
 #define PERFETTO_ENABLE_LEGACY_TRACE_EVENTS 1
@@ -218,7 +219,6 @@ using ::testing::Contains;
 using ::testing::Each;
 using ::testing::ElementsAre;
 using ::testing::HasSubstr;
-using ::testing::Invoke;
 using ::testing::InvokeWithoutArgs;
 using ::testing::IsEmpty;
 using ::testing::MockFunction;
@@ -331,6 +331,7 @@ class MockTracingMuxer : public perfetto::internal::TracingMuxer {
   struct DataSource {
     perfetto::DataSourceDescriptor dsd;
     perfetto::internal::DataSourceStaticState* static_state;
+    perfetto::internal::DataSourceParams params;
   };
 
   MockTracingMuxer() : TracingMuxer(nullptr), prev_instance_(instance_) {
@@ -341,10 +342,10 @@ class MockTracingMuxer : public perfetto::internal::TracingMuxer {
   bool RegisterDataSource(
       const perfetto::DataSourceDescriptor& dsd,
       DataSourceFactory,
-      perfetto::internal::DataSourceParams,
+      perfetto::internal::DataSourceParams params,
       bool,
       perfetto::internal::DataSourceStaticState* static_state) override {
-    data_sources.emplace_back(DataSource{dsd, static_state});
+    data_sources.emplace_back(DataSource{dsd, static_state, params});
     return true;
   }
 
@@ -435,6 +436,45 @@ class TestIncrementalDataSource
 
 std::function<void(const perfetto::DataSourceBase::ClearIncrementalStateArgs&)>*
     TestIncrementalDataSource::will_clear_incremental_state;
+
+// Traits for testing ClearIncrementalState that returns true (clear succeeds)
+struct ClearIncrementalStateSuccessTraits
+    : public perfetto::DefaultDataSourceTraits {
+  using IncrementalStateType = TestIncrementalState;
+
+  static bool ClearIncrementalState(TestIncrementalState* state) {
+    // Clear the state by resetting its fields
+    state->count = 100;
+    state->flag = false;
+    return true;  // Clearing succeeded, state should be reused
+  }
+};
+
+// Traits for testing ClearIncrementalState that returns false (clear fails)
+struct ClearIncrementalStateFailureTraits
+    : public perfetto::DefaultDataSourceTraits {
+  using IncrementalStateType = TestIncrementalState;
+};
+
+// Data source for testing successful clearing
+class TestClearSuccessDataSource
+    : public perfetto::DataSource<TestClearSuccessDataSource,
+                                  ClearIncrementalStateSuccessTraits> {
+ public:
+  void OnSetup(const SetupArgs&) override {}
+  void OnStart(const StartArgs&) override {}
+  void OnStop(const StopArgs&) override {}
+};
+
+// Data source for testing failed clearing
+class TestClearFailureDataSource
+    : public perfetto::DataSource<TestClearFailureDataSource,
+                                  ClearIncrementalStateFailureTraits> {
+ public:
+  void OnSetup(const SetupArgs&) override {}
+  void OnStart(const StartArgs&) override {}
+  void OnStop(const StopArgs&) override {}
+};
 
 // A convenience wrapper around TracingSession that allows to do block on
 //
@@ -1263,11 +1303,57 @@ TEST_P(PerfettoApiTest, TrackEventTimestampUnitIncremental) {
     int min_delta = 1000 * (unit_multiplier == 1 ? 1000 : 1);
 
     EXPECT_EQ(0, event_map.at("Event1").timestamp);
-    EXPECT_GT(event_map.at("Event2").timestamp, min_delta);
-    EXPECT_GT(event_map.at("Event3").timestamp, min_delta);
+    EXPECT_GE(event_map.at("Event2").timestamp, min_delta);
+    EXPECT_GE(event_map.at("Event3").timestamp, min_delta);
 
-    EXPECT_GT(event_map.at("Event2").thread_time, min_delta);
-    EXPECT_GT(event_map.at("Event3").thread_time, min_delta);
+    EXPECT_GE(event_map.at("Event2").thread_time, min_delta);
+    EXPECT_GE(event_map.at("Event3").thread_time, min_delta);
+  }
+}
+
+TEST_P(PerfettoApiTest, TrackEventThreadTimeSubsampling) {
+  for (auto subsampling : {0u, 1000u, 1000000u}) {
+    perfetto::protos::gen::TrackEventConfig te_cfg;
+    te_cfg.set_enable_thread_time_sampling(true);
+    te_cfg.set_thread_time_subsampling_ns(subsampling);
+    auto* tracing_session = NewTraceWithCategories({"foo"}, te_cfg);
+    tracing_session->get()->StartBlocking();
+    SpinForThreadTimeNanos(1000000);
+    TRACE_EVENT_BEGIN("foo", "Event1");
+    SpinForThreadTimeNanos(10);
+    TRACE_EVENT_BEGIN("foo", "Event2");
+    SpinForThreadTimeNanos(10 * 1000 * 1000);
+    TRACE_EVENT_BEGIN("foo", "Event3");
+    auto trace = StopSessionAndReturnParsedTrace(tracing_session);
+    struct TimeInfo {
+      int64_t timestamp;
+      int64_t thread_time;
+    };
+    std::unordered_map<std::string, TimeInfo> event_map;
+    for (const auto& packet : trace.packet()) {
+      if (packet.has_interned_data()) {
+        if (packet.interned_data().event_names().size() == 1) {
+          auto& event_name = packet.interned_data().event_names()[0].name();
+          if (packet.has_track_event() &&
+              packet.track_event().extra_counter_values().size() > 0) {
+            auto thread_time = packet.track_event().extra_counter_values()[0];
+            event_map[event_name] = {static_cast<int64_t>(packet.timestamp()),
+                                     thread_time};
+          }
+        }
+      }
+    }
+
+    EXPECT_EQ(0, event_map.at("Event1").timestamp);
+    EXPECT_GT(event_map.at("Event2").timestamp, 10);
+    EXPECT_GT(event_map.at("Event3").timestamp, 1000 * 1000 * 10);
+
+    if (event_map.at("Event2").timestamp < subsampling) {
+      EXPECT_EQ(event_map.at("Event2").thread_time, 0);
+    } else {
+      EXPECT_GT(event_map.at("Event2").thread_time, 10);
+    }
+    EXPECT_GT(event_map.at("Event3").thread_time, 1000 * 1000 * 10);
   }
 }
 
@@ -1658,6 +1744,160 @@ TEST_P(PerfettoApiTest, ClearIncrementalStateMultipleInstances) {
       ClearDataSourceTlsStateOnReset<TestIncrementalDataSource>();
 }
 
+TEST_P(PerfettoApiTest, ClearIncrementalStateTraitSuccess) {
+  if constexpr (
+      !PERFETTO_FLAGS_TRACK_EVENT_INCREMENTAL_STATE_CLEAR_NOT_DESTROY) {
+    GTEST_SKIP()
+        << "Test requires flag to be set:"
+           "PERFETTO_FLAGS_TRACK_EVENT_INCREMENTAL_STATE_CLEAR_NOT_DESTROY";
+  }
+
+  // Test that when the ClearIncrementalState trait method returns true,
+  // the state is cleared in place (not destroyed and recreated).
+
+  perfetto::DataSourceDescriptor dsd;
+  dsd.set_name("clear_success_data_source");
+  TestClearSuccessDataSource::Register(dsd);
+  perfetto::test::SyncProducers();
+
+  // Setup the trace config with an incremental state clearing period.
+  perfetto::TraceConfig cfg;
+  cfg.set_duration_ms(500);
+  cfg.add_buffers()->set_size_kb(1024);
+  auto* ds_cfg = cfg.add_data_sources()->mutable_config();
+  ds_cfg->set_name("clear_success_data_source");
+  auto* is_cfg = cfg.mutable_incremental_state_config();
+  is_cfg->set_clear_period_ms(10);
+
+  // Create a new trace session.
+  auto* tracing_session = NewTrace(cfg);
+
+  // Reset the tracking variables
+  TestIncrementalState::constructed = false;
+  TestIncrementalState::destroyed = false;
+
+  tracing_session->get()->StartBlocking();
+
+  // Access the incremental state to create it
+  TestClearSuccessDataSource::Trace(
+      [&](TestClearSuccessDataSource::TraceContext ctx) {
+        auto* incr_state = ctx.GetIncrementalState();
+        EXPECT_TRUE(TestIncrementalState::constructed);
+        EXPECT_FALSE(TestIncrementalState::destroyed);
+        // Modify the state
+        incr_state->count = 42;
+        incr_state->flag = true;
+      });
+
+  // Wait for at least one clear period to elapse
+  std::this_thread::sleep_for(std::chrono::milliseconds(15));
+
+  // Reset destroyed flag before accessing state again
+  TestIncrementalState::destroyed = false;
+
+  // Access the incremental state again - this should trigger the clear
+  // Since ClearIncrementalState returns true, the state should be cleared
+  // in place (not destroyed)
+  constexpr size_t kMaxLoops = 20;
+  bool state_was_cleared = false;
+  for (size_t i = 0; i < kMaxLoops && !state_was_cleared; i++) {
+    TestClearSuccessDataSource::Trace(
+        [&](TestClearSuccessDataSource::TraceContext ctx) {
+          auto* incr_state = ctx.GetIncrementalState();
+          // Check if state was cleared (count reset to 100, flag reset to
+          // false)
+          if (incr_state->count == 100 && incr_state->flag == false) {
+            state_was_cleared = true;
+            // State should NOT have been destroyed and recreated
+            EXPECT_FALSE(TestIncrementalState::destroyed);
+          }
+        });
+    if (!state_was_cleared) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+  }
+
+  EXPECT_TRUE(state_was_cleared) << "State was not cleared after waiting";
+
+  tracing_session->get()->StopBlocking();
+  perfetto::test::TracingMuxerImplInternalsForTest::
+      ClearDataSourceTlsStateOnReset<TestClearSuccessDataSource>();
+}
+
+TEST_P(PerfettoApiTest, ClearIncrementalStateTraitFailure) {
+  // Test that when the ClearIncrementalState trait method returns false,
+  // the state is destroyed and recreated.
+
+  perfetto::DataSourceDescriptor dsd;
+  dsd.set_name("clear_failure_data_source");
+  TestClearFailureDataSource::Register(dsd);
+  perfetto::test::SyncProducers();
+
+  // Setup the trace config with an incremental state clearing period.
+  perfetto::TraceConfig cfg;
+  cfg.set_duration_ms(500);
+  cfg.add_buffers()->set_size_kb(1024);
+  auto* ds_cfg = cfg.add_data_sources()->mutable_config();
+  ds_cfg->set_name("clear_failure_data_source");
+  auto* is_cfg = cfg.mutable_incremental_state_config();
+  is_cfg->set_clear_period_ms(10);
+
+  // Create a new trace session.
+  auto* tracing_session = NewTrace(cfg);
+
+  // Reset the tracking variables
+  TestIncrementalState::constructed = false;
+  TestIncrementalState::destroyed = false;
+
+  tracing_session->get()->StartBlocking();
+
+  // Access the incremental state to create it
+  TestClearFailureDataSource::Trace(
+      [&](TestClearFailureDataSource::TraceContext ctx) {
+        auto* incr_state = ctx.GetIncrementalState();
+        EXPECT_TRUE(TestIncrementalState::constructed);
+        EXPECT_FALSE(TestIncrementalState::destroyed);
+        // Modify the state
+        incr_state->count = 42;
+        incr_state->flag = true;
+      });
+
+  // Wait for at least one clear period to elapse
+  std::this_thread::sleep_for(std::chrono::milliseconds(15));
+
+  // Reset tracking flags before accessing state again
+  TestIncrementalState::constructed = false;
+  TestIncrementalState::destroyed = false;
+
+  // Access the incremental state again - this should trigger the clear attempt
+  // Since ClearIncrementalState returns false, the state should be destroyed
+  // and recreated
+  constexpr size_t kMaxLoops = 20;
+  bool state_was_recreated = false;
+  for (size_t i = 0; i < kMaxLoops && !state_was_recreated; i++) {
+    TestClearFailureDataSource::Trace(
+        [&](TestClearFailureDataSource::TraceContext ctx) {
+          auto* incr_state = ctx.GetIncrementalState();
+          (void)incr_state;
+          // Check if state was destroyed and recreated
+          if (TestIncrementalState::destroyed &&
+              TestIncrementalState::constructed) {
+            state_was_recreated = true;
+          }
+        });
+    if (!state_was_recreated) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+  }
+
+  EXPECT_TRUE(state_was_recreated)
+      << "State was not destroyed and recreated after waiting";
+
+  tracing_session->get()->StopBlocking();
+  perfetto::test::TracingMuxerImplInternalsForTest::
+      ClearDataSourceTlsStateOnReset<TestClearFailureDataSource>();
+}
+
 TEST_P(PerfettoApiTest, TrackEventRegistrationWithModule) {
   perfetto::internal::TrackEventDataSource::ResetForTesting();
   MockTracingMuxer muxer;
@@ -1704,6 +1944,38 @@ TEST_P(PerfettoApiTest, TrackEventDescriptor) {
   EXPECT_EQ("slow_category", desc.available_categories()[7].name());
   EXPECT_EQ("slow", desc.available_categories()[7].tags()[0]);
   EXPECT_EQ("disabled-by-default-cat", desc.available_categories()[8].name());
+}
+
+// Verifies that TracingInitArgs::track_event_buffer_exhausted_policy is
+// plumbed through to the DataSourceParams at registration time.
+//
+// In production, the policy is set via TracingInitArgs:
+//   perfetto::TracingInitArgs args;
+//   args.track_event_buffer_exhausted_policy =
+//       perfetto::BufferExhaustedPolicy::kStall;
+//   perfetto::Tracing::Initialize(args);
+//
+// This test uses MockTracingMuxer to inspect the params, so it calls the
+// internal API that Tracing::Initialize() delegates to.
+TEST_P(PerfettoApiTest, TrackEventSetBufferExhaustedPolicy) {
+  perfetto::internal::TrackEventDataSource::ResetForTesting();
+  MockTracingMuxer muxer;
+
+  // By default, the policy should be kDrop.
+  perfetto::TrackEvent::Register();
+  ASSERT_EQ(1u, muxer.data_sources.size());
+  EXPECT_EQ(perfetto::BufferExhaustedPolicy::kDrop,
+            muxer.data_sources[0].params.default_buffer_exhausted_policy);
+
+  // Simulate TracingInitArgs::track_event_buffer_exhausted_policy = kStall.
+  muxer.data_sources.clear();
+  perfetto::internal::TrackEventDataSource::ResetForTesting();
+  perfetto::internal::TrackEventInternal::SetBufferExhaustedPolicy(
+      perfetto::BufferExhaustedPolicy::kStall);
+  perfetto::TrackEvent::Register();
+  ASSERT_EQ(1u, muxer.data_sources.size());
+  EXPECT_EQ(perfetto::BufferExhaustedPolicy::kStall,
+            muxer.data_sources[0].params.default_buffer_exhausted_policy);
 }
 
 TEST_P(PerfettoApiTest, TrackEventSharedIncrementalState) {
@@ -5251,6 +5523,8 @@ TEST_P(PerfettoApiTest, NoFlushFlag) {
   dsd_flush.set_track_event_descriptor_raw("DESC_");
   UpdateDataSource<FlushDataSource>(dsd_flush);
 
+  perfetto::test::SyncProducers();
+
   result = tracing_session->QueryServiceStateBlocking();
   ASSERT_TRUE(result.success);
   ASSERT_TRUE(state.ParseFromArray(result.service_state_data.data(),
@@ -5892,7 +6166,8 @@ TEST_P(PerfettoApiTest, ConsoleInterceptorVerify) {
     // Ignore timestamps and process/thread ids.
     std::string s(line.data() + 28);
     // Filter out durations.
-    s = std::regex_replace(s, std::regex(" [+][0-9]*ms"), "");
+    auto re = perfetto::base::Regex::CreateOrCheck(" [+][0-9]*ms");
+    s = re.GlobalReplace(s, "");
     lines.push_back(std::move(s));
   }
   fclose(f);
@@ -6153,6 +6428,7 @@ TEST_P(PerfettoApiTest, TrackEventObserver_AsyncStop) {
     ~Observer() override = default;
 
     void OnStop(const perfetto::DataSourceBase::StopArgs& args) {
+      std::lock_guard<std::mutex> lock(mutex_);
       async_stop_closure_ = args.HandleStopAsynchronously();
     }
 
@@ -6161,10 +6437,16 @@ TEST_P(PerfettoApiTest, TrackEventObserver_AsyncStop) {
       EXPECT_TRUE(TRACE_EVENT_CATEGORY_ENABLED("foo"));
       TRACE_EVENT_INSTANT("foo", "FinalEvent");
       perfetto::TrackEvent::Flush();
-      async_stop_closure_();
+      std::function<void()> closure;
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        closure = async_stop_closure_;
+      }
+      closure();
     }
 
    private:
+    std::mutex mutex_;
     std::function<void()> async_stop_closure_;
   };
 
@@ -7665,16 +7947,16 @@ TEST(PerfettoApiInitTest, AsyncSocketDisconnect) {
   SetCreateSocketFunction(mock_create_socket.AsStdFunction());
 
   EXPECT_CALL(mock_create_socket, Call)
-      .WillOnce(Invoke([&socket_callback, &create_socket_called1](
-                           perfetto::CreateSocketCallback cb) {
+      .WillOnce([&socket_callback,
+                 &create_socket_called1](perfetto::CreateSocketCallback cb) {
         socket_callback = cb;
         create_socket_called1.Notify();
-      }))
-      .WillOnce(Invoke([&socket_callback, &create_socket_called2](
-                           perfetto::CreateSocketCallback cb) {
+      })
+      .WillOnce([&socket_callback,
+                 &create_socket_called2](perfetto::CreateSocketCallback cb) {
         socket_callback = cb;
         create_socket_called2.Notify();
-      }));
+      });
 
   perfetto::Tracing::Initialize(args);
   create_socket_called1.Wait();
@@ -7801,7 +8083,7 @@ struct BackendTypeAsString {
       case perfetto::kUnspecifiedBackend:
         return "Unspec";
     }
-    return nullptr;
+    return "";
   }
 };
 

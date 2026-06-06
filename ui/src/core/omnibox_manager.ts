@@ -12,14 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import {OmniboxManager, PromptChoices} from '../public/omnibox';
+import {DisposableStack} from '../base/disposable_stack';
+import type {
+  OmniboxManager,
+  OmniboxModeDescriptor,
+  PromptChoices,
+} from '../public/omnibox';
 import {raf} from './raf_scheduler';
 
 export enum OmniboxMode {
   Search,
-  Query,
   Command,
   Prompt,
+  RegisteredMode,
 }
 
 interface Prompt {
@@ -39,6 +44,9 @@ export class OmniboxManagerImpl implements OmniboxManager {
   private _forceShortTextSearch = false;
   private _text = '';
   private _statusMessageContainer: {msg?: string} = {};
+  private _promptsDisabled = false;
+  private _registeredModes = new Map<string, OmniboxModeDescriptor>();
+  private _activeRegisteredMode?: OmniboxModeDescriptor;
 
   get mode(): OmniboxMode {
     return this._mode;
@@ -88,6 +96,7 @@ export class OmniboxManagerImpl implements OmniboxManager {
 
   setMode(mode: OmniboxMode, focus = true): void {
     this._mode = mode;
+    this._activeRegisteredMode = undefined;
     this._focusOmniboxNextRender = focus;
     this._omniboxSelectionIndex = 0;
     this._text = '';
@@ -112,21 +121,32 @@ export class OmniboxManagerImpl implements OmniboxManager {
   // Start a prompt. If options are supplied, the user must pick one from the
   // list, otherwise the input is free-form text.
   prompt(text: string): Promise<string | undefined>;
+  prompt(text: string, defaultValue: string): Promise<string | undefined>;
   prompt(
     text: string,
-    options?: ReadonlyArray<string>,
+    choices: ReadonlyArray<string>,
   ): Promise<string | undefined>;
-  prompt<T>(text: string, options?: PromptChoices<T>): Promise<T | undefined>;
+  prompt<T>(text: string, choices: PromptChoices<T>): Promise<T | undefined>;
   prompt<T>(
     text: string,
-    choices?: ReadonlyArray<string> | PromptChoices<T>,
+    choicesOrDefaultValue?: ReadonlyArray<string> | PromptChoices<T> | string,
   ): Promise<string | T | undefined> {
+    if (this._promptsDisabled) {
+      return Promise.resolve(undefined);
+    }
+
     this._mode = OmniboxMode.Prompt;
     this._omniboxSelectionIndex = 0;
     this.rejectPendingPrompt();
     this._focusOmniboxNextRender = true;
 
-    if (choices && 'getName' in choices) {
+    // Handle PromptChoices<T> case
+    if (
+      choicesOrDefaultValue !== undefined &&
+      typeof choicesOrDefaultValue === 'object' &&
+      'getName' in choicesOrDefaultValue
+    ) {
+      const choices = choicesOrDefaultValue as PromptChoices<T>;
       return new Promise<T | undefined>((resolve) => {
         const choiceMap = new Map(
           choices.values.map((choice) => [choices.getName(choice), choice]),
@@ -142,10 +162,32 @@ export class OmniboxManagerImpl implements OmniboxManager {
       });
     }
 
+    // Handle ReadonlyArray<string> choices case
+    if (
+      choicesOrDefaultValue !== undefined &&
+      Array.isArray(choicesOrDefaultValue)
+    ) {
+      const choices = choicesOrDefaultValue as ReadonlyArray<string>;
+      return new Promise<string | undefined>((resolve) => {
+        this._pendingPrompt = {
+          text,
+          options: choices.map((value) => ({key: value, displayName: value})),
+          resolve,
+        };
+      });
+    }
+
+    // Handle free-form input (with or without default value)
+    const defaultValue =
+      typeof choicesOrDefaultValue === 'string'
+        ? choicesOrDefaultValue
+        : undefined;
     return new Promise<string | undefined>((resolve) => {
+      if (defaultValue !== undefined) {
+        this.setText(defaultValue);
+      }
       this._pendingPrompt = {
         text,
-        options: choices?.map((value) => ({key: value, displayName: value})),
         resolve,
       };
     });
@@ -172,6 +214,60 @@ export class OmniboxManagerImpl implements OmniboxManager {
     this.setMode(defaultMode, focus);
     this._omniboxSelectionIndex = 0;
     this._statusMessageContainer = {};
+  }
+
+  disablePrompts(): Disposable {
+    const trash = new DisposableStack();
+    if (this._promptsDisabled) {
+      return trash;
+    }
+    trash.defer(() => (this._promptsDisabled = false));
+    this._promptsDisabled = true;
+    this.rejectPendingPrompt();
+    return trash;
+  }
+
+  get activeRegisteredMode(): OmniboxModeDescriptor | undefined {
+    return this._activeRegisteredMode;
+  }
+
+  get registeredModes(): ReadonlyMap<string, OmniboxModeDescriptor> {
+    return this._registeredModes;
+  }
+
+  registerMode(desc: OmniboxModeDescriptor): Disposable {
+    if (desc.trigger.length !== 1) {
+      throw new Error(
+        `Omnibox mode trigger must be a single character, got '${desc.trigger}'`,
+      );
+    }
+    if (this._registeredModes.has(desc.trigger)) {
+      throw new Error(
+        `Omnibox mode with trigger '${desc.trigger}' is already registered`,
+      );
+    }
+    this._registeredModes.set(desc.trigger, desc);
+    const trash = new DisposableStack();
+    trash.defer(() => {
+      this._registeredModes.delete(desc.trigger);
+      if (this._activeRegisteredMode === desc) {
+        this.reset();
+      }
+    });
+    return trash;
+  }
+
+  activateRegisteredMode(trigger: string, focus = true): void {
+    const desc = this._registeredModes.get(trigger);
+    if (desc === undefined) {
+      throw new Error(`No omnibox mode registered for trigger '${trigger}'`);
+    }
+    this._activeRegisteredMode = desc;
+    this._mode = OmniboxMode.RegisteredMode;
+    this._focusOmniboxNextRender = focus;
+    this._omniboxSelectionIndex = 0;
+    this._text = '';
+    this.rejectPendingPrompt();
   }
 
   private rejectPendingPrompt() {

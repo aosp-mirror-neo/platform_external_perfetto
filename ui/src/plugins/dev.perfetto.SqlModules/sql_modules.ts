@@ -12,18 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import {
-  DurationColumn,
-  ProcessIdColumn,
-  SchedIdColumn,
-  SliceIdColumn,
-  StandardColumn,
-  ThreadIdColumn,
-  ThreadStateIdColumn,
-  TimestampColumn,
-} from '../../components/widgets/sql/table/columns';
-import {TableColumn} from '../../components/widgets/sql/table/table_column';
-import {SqlTableDescription} from '../../components/widgets/sql/table/table_description';
+import type {TableColumn} from '../../components/widgets/sql/table/table_column';
+import type {SqlTableDefinition} from '../../components/widgets/sql/table/table_description';
+import type {PerfettoSqlType} from '../../trace_processor/perfetto_sql_type';
 
 // Handles the access to all of the Perfetto SQL modules accessible to Trace
 //  Processor.
@@ -45,7 +36,21 @@ export interface SqlModules {
   // SQL module.
   getModuleForTable(tableName: string): SqlModule | undefined;
 
-  findAllTablesWithLinkedId(tableAndColumn: TableAndColumn): SqlTable[];
+  // Returns true if the module is disabled due to missing data in the trace.
+  isModuleDisabled(moduleName: string): boolean;
+
+  // Returns whether a specific table passed its own data availability check.
+  // Returns undefined if no per-table check exists for this table.
+  // When undefined, callers fall back to isModuleDisabled.
+  tablePassedDataCheck?(tableName: string): boolean | undefined;
+
+  // Returns the set of all disabled module names.
+  getDisabledModules(): ReadonlySet<string>;
+
+  // Triggers the data availability checks if not already started.
+  // Safe to call multiple times - subsequent calls are no-ops.
+  // Returns a promise that resolves when initialization is complete.
+  ensureInitialized(): Promise<void>;
 }
 
 // Handles the access to a specific Perfetto SQL Package. Package consists of
@@ -65,13 +70,14 @@ export interface SqlPackage {
   // Returns sqlModule containing table with provided name.
   getModuleForTable(tableName: string): SqlModule | undefined;
 
-  // Returns sqlTableDescription of the table with provided name.
-  getSqlTableDescription(tableName: string): SqlTableDescription | undefined;
+  // Returns sqlTableDefinition of the table with provided name.
+  getSqlTableDefinition(tableName: string): SqlTableDefinition | undefined;
 }
 
 // Handles the access to a specific Perfetto SQL module.
 export interface SqlModule {
   readonly includeKey: string;
+  readonly tags: string[];
   readonly tables: SqlTable[];
   readonly functions: SqlFunction[];
   readonly tableFunctions: SqlTableFunction[];
@@ -80,8 +86,8 @@ export interface SqlModule {
   // Returns sqlTable with provided name.
   getTable(tableName: string): SqlTable | undefined;
 
-  // Returns sqlTableDescription of the table with provided name.
-  getSqlTableDescription(tableName: string): SqlTableDescription | undefined;
+  // Returns sqlTableDefinition of the table with provided name.
+  getSqlTableDefinition(tableName: string): SqlTableDefinition | undefined;
 }
 
 // The definition of Perfetto SQL table/view.
@@ -90,20 +96,12 @@ export interface SqlTable {
   readonly includeKey?: string;
   readonly description: string;
   readonly type: string;
+  readonly importance?: 'core' | 'high' | 'mid' | 'low';
+  readonly dataCheckSql?: string;
   readonly columns: SqlColumn[];
-
-  readonly idColumn: SqlColumn | undefined;
-  readonly linkedIdColumns: SqlColumn[];
-  readonly joinIdColumns: SqlColumn[];
 
   // Returns all columns as TableColumns.
   getTableColumns(): TableColumn[];
-
-  getIdColumns(): SqlColumn[];
-  getJoinIdColumns(): SqlColumn[];
-
-  getIdTables(): TableAndColumn[];
-  getJoinIdTables(): TableAndColumn[];
 }
 
 // The definition of Perfetto SQL function.
@@ -135,7 +133,7 @@ export interface SqlMacro {
 export interface SqlColumn {
   readonly name: string;
   readonly description?: string;
-  readonly type: SqlType;
+  readonly type?: PerfettoSqlType;
 }
 
 // The definition of Perfetto SQL argument. Can be used for functions, table
@@ -153,56 +151,16 @@ export interface TableAndColumn {
   isEqual(o: TableAndColumn): boolean;
 }
 
-export interface SqlType {
-  readonly name: string;
-  readonly shortName: string;
-  readonly tableAndColumn?: TableAndColumn;
-}
-
-export function createTableColumnFromPerfettoSql(
-  col: SqlColumn,
+// Returns true if a table should be considered disabled (no data).
+// Uses table-level availability when known, falls back to module-level.
+export function isTableEffectivelyDisabled(
+  sqlModules: SqlModules,
   tableName: string,
-): TableColumn {
-  if (col.type.shortName === 'timestamp') {
-    return new TimestampColumn(col.name);
+): boolean {
+  const availability = sqlModules.tablePassedDataCheck?.(tableName);
+  if (availability !== undefined) {
+    return !availability;
   }
-  if (col.type.shortName === 'duration') {
-    return new DurationColumn(col.name);
-  }
-
-  if (col.type.shortName === 'id') {
-    switch (tableName.toLowerCase()) {
-      case 'slice':
-        return new SliceIdColumn(col.name, {type: 'id'});
-      case 'thread':
-        return new ThreadIdColumn(col.name, {type: 'id'});
-      case 'process':
-        return new ProcessIdColumn(col.name, {type: 'id'});
-      case 'thread_state':
-        return new ThreadStateIdColumn(col.name);
-      case 'sched':
-        return new SchedIdColumn(col.name);
-    }
-    return new StandardColumn(col.name);
-  }
-
-  if (col.type.shortName === 'joinid') {
-    if (col.type.tableAndColumn === undefined) {
-      return new StandardColumn(col.name);
-    }
-    switch (col.type.tableAndColumn.table.toLowerCase()) {
-      case 'slice':
-        return new SliceIdColumn(col.name);
-      case 'thread':
-        return new ThreadIdColumn(col.name);
-      case 'process':
-        return new ProcessIdColumn(col.name);
-      case 'thread_state':
-        return new ThreadStateIdColumn(col.name);
-      case 'sched':
-        return new SchedIdColumn(col.name);
-    }
-  }
-
-  return new StandardColumn(col.name);
+  const module = sqlModules.getModuleForTable(tableName);
+  return module !== undefined && sqlModules.isModuleDisabled(module.includeKey);
 }

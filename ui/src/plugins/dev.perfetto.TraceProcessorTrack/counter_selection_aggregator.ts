@@ -13,11 +13,14 @@
 // limitations under the License.
 
 import {Duration} from '../../base/time';
-import {ColumnDef, Sorting} from '../../components/aggregation';
-import {Aggregation, Aggregator} from '../../components/aggregation_adapter';
-import {AreaSelection} from '../../public/selection';
+import type {ColumnDef} from '../../components/aggregation';
+import type {
+  Aggregation,
+  Aggregator,
+} from '../../components/aggregation_adapter';
+import type {AreaSelection} from '../../public/selection';
 import {COUNTER_TRACK_KIND} from '../../public/track_kinds';
-import {Engine} from '../../trace_processor/engine';
+import type {Engine} from '../../trace_processor/engine';
 
 export class CounterSelectionAggregator implements Aggregator {
   readonly id = 'counter_aggregation';
@@ -25,7 +28,7 @@ export class CounterSelectionAggregator implements Aggregator {
   probe(area: AreaSelection): Aggregation | undefined {
     const trackIds: (string | number)[] = [];
     for (const trackInfo of area.tracks) {
-      if (trackInfo?.tags?.kind === COUNTER_TRACK_KIND) {
+      if (trackInfo?.tags?.kinds?.includes(COUNTER_TRACK_KIND)) {
         trackInfo.tags?.trackIds && trackIds.push(...trackInfo.tags.trackIds);
       }
     }
@@ -131,48 +134,53 @@ export class CounterSelectionAggregator implements Aggregator {
       {
         title: 'Name',
         columnId: 'name',
+        sort: 'DESC',
       },
       {
         title: 'Delta value',
         columnId: 'delta_value',
+        formatHint: 'NUMERIC',
       },
       {
         title: 'Rate /s',
         columnId: 'rate',
+        formatHint: 'NUMERIC',
       },
       {
         title: 'Weighted avg value',
         columnId: 'avg_value',
+        formatHint: 'NUMERIC',
       },
       {
         title: 'Count',
         columnId: 'count',
         sum: true,
+        formatHint: 'NUMERIC',
       },
       {
         title: 'First value',
         columnId: 'first_value',
+        formatHint: 'NUMERIC',
       },
       {
         title: 'Last value',
         columnId: 'last_value',
+        formatHint: 'NUMERIC',
       },
       {
         title: 'Min value',
         columnId: 'min_value',
+        formatHint: 'NUMERIC',
       },
       {
         title: 'Max value',
         columnId: 'max_value',
+        formatHint: 'NUMERIC',
       },
     ];
   }
 
   getTabName() {
     return 'Counters';
-  }
-
-  getDefaultSorting(): Sorting {
-    return {column: 'name', direction: 'DESC'};
   }
 }

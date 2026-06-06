@@ -34,7 +34,7 @@
 #include "src/trace_processor/importers/perf/auxtrace_info_record.h"
 #include "src/trace_processor/importers/perf/auxtrace_record.h"
 #include "src/trace_processor/importers/perf/perf_file.h"
-#include "src/trace_processor/importers/perf/perf_session.h"
+#include "src/trace_processor/importers/perf/perf_invocation.h"
 #include "src/trace_processor/importers/perf/perf_tracker.h"
 #include "src/trace_processor/sorter/trace_sorter.h"
 #include "src/trace_processor/util/trace_blob_view_reader.h"
@@ -56,7 +56,8 @@ class PerfDataTokenizer : public ChunkedTraceReader {
 
   // ChunkedTraceReader implementation
   base::Status Parse(TraceBlobView) override;
-  base::Status NotifyEndOfFile() override;
+  base::Status OnPushDataToSorter() override;
+  void OnEventsFullyExtracted() override;
 
  private:
   enum class ParsingState : uint8_t {
@@ -89,7 +90,7 @@ class PerfDataTokenizer : public ChunkedTraceReader {
   base::Status ProcessTimeConvRecord(Record record);
   base::Status ProcessItraceStartRecord(Record record);
 
-  base::StatusOr<int64_t> ExtractTraceTimestamp(const Record& record);
+  std::optional<int64_t> ExtractTraceTimestamp(const Record& record);
 
   TraceProcessorContext* context_;
   PerfTracker perf_tracker_;
@@ -106,11 +107,24 @@ class PerfDataTokenizer : public ChunkedTraceReader {
   // the sections.
   std::vector<std::pair<uint8_t, PerfFile::Section>> feature_sections_;
 
-  RefPtr<PerfSession> perf_session_;
+  RefPtr<PerfInvocation> perf_invocation_;
 
   util::TraceBlobViewReader buffer_;
 
-  int64_t latest_timestamp_ = 0;
+  // Records without timestamps (e.g. MMAP, MMAP2) are buffered here
+  // until we see the first record with a valid timestamp. Then they are
+  // flushed with that timestamp.
+  std::vector<Record> pending_records_without_timestamp_;
+
+  // All COMM records are buffered and pushed in file order at NotifyEndOfFile.
+  struct BufferedCommRecord {
+    Record record;
+    std::optional<int64_t> timestamp;
+  };
+  std::vector<BufferedCommRecord> buffered_comm_records_;
+
+  // Minimum timestamp seen across all records (for records without timestamps)
+  std::optional<int64_t> min_timestamp_;
 
   std::optional<AuxtraceRecord> current_auxtrace_;
   AuxStreamManager aux_manager_;

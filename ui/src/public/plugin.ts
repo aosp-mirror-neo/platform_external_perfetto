@@ -12,8 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import {Trace} from './trace';
-import {App} from './app';
+import type {Trace} from './trace';
+import type {App} from './app';
+import type {RouteArgs} from './route_schema';
 
 /**
  * This interface defines the shape of the plugins's class constructor (i.e. the
@@ -28,8 +29,7 @@ export interface PerfettoPluginStatic<T extends PerfettoPlugin> {
   readonly id: string;
   readonly description?: string;
   readonly dependencies?: ReadonlyArray<PerfettoPluginStatic<PerfettoPlugin>>;
-  onActivate?(app: App): void;
-  metricVisualisations?(): MetricVisualisation[];
+  onActivate?(app: App, args: RouteArgs): void;
   new (trace: Trace): T;
 }
 
@@ -38,43 +38,10 @@ export interface PerfettoPluginStatic<T extends PerfettoPlugin> {
  * is created from the class constructor above at trace load time.
  */
 export interface PerfettoPlugin {
-  onTraceLoad?(ctx: Trace): Promise<void>;
-}
-
-export interface MetricVisualisation {
-  // The name of the metric e.g. 'android_camera'
-  metric: string;
-
-  // A vega or vega-lite visualisation spec.
-  // The data from the metric under path will be exposed as a
-  // datasource named "metric" in Vega(-Lite)
-  spec: string;
-
-  // A path index into the metric.
-  // For example if the metric returns the folowing protobuf:
-  // {
-  //   foo {
-  //     bar {
-  //       baz: { name: "a" }
-  //       baz: { name: "b" }
-  //       baz: { name: "c" }
-  //     }
-  //   }
-  // }
-  // That becomes the following json:
-  // { "foo": { "bar": { "baz": [
-  //  {"name": "a"},
-  //  {"name": "b"},
-  //  {"name": "c"},
-  // ]}}}
-  // And given path = ["foo", "bar", "baz"]
-  // We extract:
-  // [ {"name": "a"}, {"name": "b"}, {"name": "c"} ]
-  // And pass that to the vega(-lite) visualisation.
-  path: string[];
+  onTraceLoad?(ctx: Trace, args?: {[key: string]: unknown}): Promise<void>;
 }
 
 export interface PluginManager {
   getPlugin<T extends PerfettoPlugin>(plugin: PerfettoPluginStatic<T>): T;
-  metricVisualisations(): MetricVisualisation[];
+  isPluginEnabled(id: string): boolean;
 }

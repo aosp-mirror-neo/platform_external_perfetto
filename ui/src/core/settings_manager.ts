@@ -12,23 +12,34 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import {z} from 'zod';
-import {
+import type {z} from 'zod';
+import type {
   Setting,
   SettingDescriptor,
   SettingRenderer,
   SettingsManager,
 } from '../public/settings';
-import {Storage} from './storage';
+import type {Storage} from './storage';
 
 export const PERFETTO_SETTINGS_STORAGE_KEY = 'perfettoSettings';
 
+function deepFreeze<T>(obj: T): T {
+  if (obj === null || typeof obj !== 'object') return obj;
+  Object.freeze(obj);
+  Object.values(obj).forEach(deepFreeze);
+  return obj;
+}
+
 // Implement the Setting interface for registered settings
-class SettingImpl<T> implements Setting<T> {
-  readonly bootValue?: T;
+export class SettingImpl<T> implements Setting<T> {
+  // Record what the raw value was at startup. This is used to determine if a
+  // reload is required.
+  readonly bootRawValue: unknown;
+  private cache?: {rawValue: unknown; normalizedValue: T};
 
   constructor(
     private readonly manager: SettingsManagerImpl,
+    public readonly pluginId: string | undefined,
     public readonly id: string,
     public readonly name: string,
     public readonly description: string,
@@ -36,10 +47,9 @@ class SettingImpl<T> implements Setting<T> {
     public readonly schema: z.ZodType<T>,
     public readonly requiresReload: boolean = false,
     public readonly render?: SettingRenderer<T>,
+    public readonly headless: boolean = false,
   ) {
-    // Record what the value was at startup. This is used to determine if a
-    // reload is required.
-    this.bootValue = this.get();
+    this.bootRawValue = this.manager.getStore()[this.id];
   }
 
   get isDefault(): boolean {
@@ -48,27 +58,23 @@ class SettingImpl<T> implements Setting<T> {
   }
 
   get(): T {
-    const storedValue = this.manager.getStoredValue(this.id);
-    const parseResult = this.schema.safeParse(storedValue);
-    return parseResult.success ? parseResult.data : this.defaultValue;
+    const rawValue = this.manager.getStore()[this.id];
+    const cache = this.cache;
+    if (cache !== undefined && cache.rawValue === rawValue) {
+      return cache.normalizedValue;
+    }
+    const parseResult = this.schema.safeParse(rawValue);
+    // Deep freeze the object to prevent accidential mutations - will throw in
+    // if attempted (in strict mode - which is the default for TS).
+    const normalizedValue = deepFreeze(
+      parseResult.success ? parseResult.data : this.defaultValue,
+    );
+    this.cache = {rawValue, normalizedValue};
+    return normalizedValue;
   }
 
   set(newValue: T): void {
-    const parseResult = this.schema.safeParse(newValue);
-    if (!parseResult.success) {
-      console.error(
-        `Invalid value for setting "${this.id}":`,
-        newValue,
-        'Error:',
-        parseResult.error,
-      );
-      return;
-    }
-
-    const validatedValue = parseResult.data;
-    if (this.get() !== validatedValue) {
-      this.manager.updateStoredValue(this.id, validatedValue);
-    }
+    this.manager.updateStoredValue(this.id, newValue);
   }
 
   reset(): void {
@@ -83,7 +89,7 @@ class SettingImpl<T> implements Setting<T> {
 
 export class SettingsManagerImpl implements SettingsManager {
   private readonly registry = new Map<string, SettingImpl<unknown>>();
-  private currentStoredValues: Record<string, unknown> = {};
+  private currentStoredValues: Readonly<Record<string, unknown>> = {};
   private readonly store: Storage;
 
   constructor(store: Storage) {
@@ -91,16 +97,12 @@ export class SettingsManagerImpl implements SettingsManager {
     this.load();
   }
 
-  register<T>(setting: SettingDescriptor<T>): Setting<T> {
-    // Determine the initial value: stored value if valid, otherwise default.
-    const storedValue = this.currentStoredValues[setting.id];
-    const parseResult = setting.schema.safeParse(storedValue);
+  get<T>(id: string): Setting<T> | undefined {
+    return this.registry.get(id) as Setting<T> | undefined;
+  }
 
-    // If the stored value was invalid, update storage with the default.
-    if (!parseResult.success && storedValue !== undefined) {
-      this.currentStoredValues[setting.id] = setting.defaultValue;
-      this.save();
-    }
+  register<T>(setting: SettingDescriptor<T>, pluginId?: string): Setting<T> {
+    // Determine the initial value: stored value if valid, otherwise default.
 
     if (this.registry.has(setting.id)) {
       throw new Error(`Setting with id "${setting.id}" already registered.`);
@@ -108,6 +110,7 @@ export class SettingsManagerImpl implements SettingsManager {
 
     const settingImpl = new SettingImpl<T>(
       this,
+      pluginId,
       setting.id,
       setting.name,
       setting.description,
@@ -115,6 +118,7 @@ export class SettingsManagerImpl implements SettingsManager {
       setting.schema,
       setting.requiresReload,
       setting.render,
+      setting.headless,
     );
 
     this.registry.set(setting.id, settingImpl as SettingImpl<unknown>);
@@ -131,9 +135,9 @@ export class SettingsManagerImpl implements SettingsManager {
     this.save();
   }
 
-  getAllSettings(): ReadonlyArray<Setting<unknown>> {
+  getAllSettings(): ReadonlyArray<SettingImpl<unknown>> {
     const settings = Array.from(this.registry.values());
-    settings.sort((a, b) => a.id.localeCompare(b.id));
+    settings.sort((a, b) => a.name.localeCompare(b.name));
     return settings;
   }
 
@@ -141,11 +145,11 @@ export class SettingsManagerImpl implements SettingsManager {
     // Check if any setting that requires reload has changed from its original value
     for (const setting of this.registry.values()) {
       if (setting.requiresReload) {
-        const bootValue = setting.bootValue;
-        const currentValue = setting.get();
-
-        // Different serialization might cause false differences, so use JSON comparison
-        if (JSON.stringify(currentValue) !== JSON.stringify(bootValue)) {
+        const currentRawValue = this.currentStoredValues[setting.id];
+        if (
+          JSON.stringify(currentRawValue) !==
+          JSON.stringify(setting.bootRawValue)
+        ) {
           return true;
         }
       }
@@ -153,19 +157,20 @@ export class SettingsManagerImpl implements SettingsManager {
     return false;
   }
 
-  // Internal method to get stored values
-  getStoredValue(id: string): unknown {
-    return this.currentStoredValues[id];
+  // Internal method to get the store reference (for cache invalidation)
+  getStore(): Readonly<Record<string, unknown>> {
+    return this.currentStoredValues;
   }
 
   // Internal method to update stored values
   updateStoredValue(id: string, value: unknown): void {
-    this.currentStoredValues[id] = value;
+    this.currentStoredValues = {...this.currentStoredValues, [id]: value};
     this.save();
   }
 
   clearStoredValue(id: string): void {
-    delete this.currentStoredValues[id];
+    const {[id]: _, ...rest} = this.currentStoredValues;
+    this.currentStoredValues = rest;
     this.save();
   }
 
@@ -178,17 +183,20 @@ export class SettingsManagerImpl implements SettingsManager {
     }
 
     // Re-validate existing registered settings after load
-    for (const runtime of this.registry.values()) {
-      const setting = runtime;
-      const storedValue = this.currentStoredValues[setting.id];
+    let needsUpdate = false;
+    let updatedValues = this.currentStoredValues;
+    for (const setting of this.registry.values()) {
+      const storedValue = updatedValues[setting.id];
       const parseResult = setting.schema.safeParse(storedValue);
 
       // Ensure storage reflects the potentially corrected value
       if (!parseResult.success && storedValue !== undefined) {
-        this.currentStoredValues[setting.id] = setting.defaultValue;
+        updatedValues = {...updatedValues, [setting.id]: setting.defaultValue};
+        needsUpdate = true;
       }
-
-      // Don't overwrite originalValues here since they'll be set during registration
+    }
+    if (needsUpdate) {
+      this.currentStoredValues = updatedValues;
     }
 
     // Save potentially corrected values back to storage

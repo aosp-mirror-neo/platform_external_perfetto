@@ -15,10 +15,9 @@
 import m from 'mithril';
 import {AsyncLimiter} from '../base/async_limiter';
 import {AsyncDisposableStack} from '../base/disposable_stack';
-import {assertExists} from '../base/logging';
-import {Monitor} from '../base/monitor';
+import {assertExists} from '../base/assert';
 import {uuidv4Sql} from '../base/uuid';
-import {Engine} from '../trace_processor/engine';
+import type {Engine} from '../trace_processor/engine';
 import {
   createPerfettoIndex,
   createPerfettoTable,
@@ -32,13 +31,17 @@ import {
 } from '../trace_processor/query_result';
 import {
   Flamegraph,
-  FlamegraphPropertyDefinition,
-  FlamegraphQueryData,
-  FlamegraphState,
-  FlamegraphView,
-  FlamegraphOptionalAction,
+  type FlamegraphPropertyDefinition,
+  type FlamegraphQueryData,
+  type FlamegraphState,
+  type FlamegraphView,
+  type FlamegraphOptionalAction,
+  type FlamegraphOptionalMarker,
 } from '../widgets/flamegraph';
-import {Trace} from '../public/trace';
+import type {Trace} from '../public/trace';
+import {sqliteString} from '../base/string_utils';
+import {SharedAsyncDisposable} from '../base/shared_disposable';
+import {Monitor} from '../base/monitor';
 
 export interface QueryFlamegraphColumn {
   // The name of the column in SQL.
@@ -47,15 +50,14 @@ export interface QueryFlamegraphColumn {
   // The human readable name describing the contents of the column.
   readonly displayName: string;
 
-  // Whether the name should be displayed in the UI.
-  readonly isVisible?: boolean;
+  // Function that determines whether the property should be displayed for a
+  // given node.
+  readonly isVisible?: (value: string) => boolean;
 }
 
 export interface AggQueryFlamegraphColumn extends QueryFlamegraphColumn {
   // The aggregation to be run when nodes are merged together in the flamegraph.
-  //
-  // TODO(lalitm): consider adding extra functions here (e.g. a top 5 or similar).
-  readonly mergeAggregation: 'ONE_OR_NULL' | 'SUM' | 'CONCAT_WITH_COMMA';
+  readonly mergeAggregation: 'ONE_OR_SUMMARY' | 'SUM' | 'CONCAT_WITH_COMMA';
 }
 
 export interface QueryFlamegraphMetric {
@@ -66,6 +68,10 @@ export interface QueryFlamegraphMetric {
   // The human readable SI-style unit of `selfValue`. Values will be shown to
   // the user suffixed with this.
   readonly unit: string;
+
+  // Label for the name column in copy stack table and tooltip.
+  // Examples: "Symbol", "Slice", "Class". Defaults to "Name".
+  readonly nameColumnLabel?: string;
 
   // SQL statement which need to be run in preparation for being able to execute
   // `statement`.
@@ -105,10 +111,27 @@ export interface QueryFlamegraphMetric {
   // Examples include showing a table of objects from a class reference
   // hierarchy.
   readonly optionalRootActions?: ReadonlyArray<FlamegraphOptionalAction>;
+
+  // Optional marker to be displayed on flamegraph nodes. Marker appears as
+  // a visual indicator (small dot) on the left side of nodes and is shown
+  // in the tooltip.
+  //
+  // Examples include marking inlined functions, optimized code, etc.
+  readonly optionalMarker?: FlamegraphOptionalMarker;
 }
 
-export interface QueryFlamegraphState {
-  state: FlamegraphState;
+export interface MetricsFromTableOrSubqueryOptions {
+  readonly tableOrSubquery: string;
+  readonly tableMetrics: ReadonlyArray<{
+    name: string;
+    unit: string;
+    columnName: string;
+  }>;
+  readonly dependencySql?: string;
+  readonly unaggregatableProperties?: ReadonlyArray<QueryFlamegraphColumn>;
+  readonly aggregatableProperties?: ReadonlyArray<AggQueryFlamegraphColumn>;
+  readonly optionalActions?: ReadonlyArray<FlamegraphOptionalAction>;
+  readonly nameColumnLabel?: string;
 }
 
 // Given a table and columns on those table (corresponding to metrics),
@@ -119,66 +142,113 @@ export interface QueryFlamegraphState {
 // columns specified by `tableMetrics[].name`, `unaggregatableProperties` and
 // `aggregatableProperties`.
 export function metricsFromTableOrSubquery(
-  tableOrSubquery: string,
-  tableMetrics: ReadonlyArray<{name: string; unit: string; columnName: string}>,
-  dependencySql?: string,
-  unaggregatableProperties?: ReadonlyArray<QueryFlamegraphColumn>,
-  aggregatableProperties?: ReadonlyArray<AggQueryFlamegraphColumn>,
-  optionalActions?: ReadonlyArray<FlamegraphOptionalAction>,
+  opts: MetricsFromTableOrSubqueryOptions,
 ): QueryFlamegraphMetric[] {
   const metrics = [];
-  for (const {name, unit, columnName} of tableMetrics) {
+  for (const {name, unit, columnName} of opts.tableMetrics) {
     metrics.push({
       name,
       unit,
-      dependencySql,
+      nameColumnLabel: opts.nameColumnLabel,
+      dependencySql: opts.dependencySql,
       statement: `
         select *, ${columnName} as value
-        from ${tableOrSubquery}
+        from ${opts.tableOrSubquery}
       `,
-      unaggregatableProperties,
-      aggregatableProperties,
-      optionalActions,
+      unaggregatableProperties: opts.unaggregatableProperties,
+      aggregatableProperties: opts.aggregatableProperties,
+      optionalNodeActions: opts.optionalActions,
     });
   }
   return metrics;
 }
 
+interface QueryFlamegraphAttrs {
+  // The metrics to display in the flamegraph. If undefined, the flamegraph will
+  // show a loading state.
+  readonly metrics?: ReadonlyArray<QueryFlamegraphMetric>;
+
+  // The current state of the flamegraph (filters, view, selected metric, etc).
+  readonly state?: FlamegraphState;
+
+  // Callback invoked when the flamegraph state changes (e.g., user changes
+  // filters, selects a different metric, etc).
+  readonly onStateChange: (state: FlamegraphState) => void;
+}
+
 // A Perfetto UI component which wraps the `Flamegraph` widget and fetches the
 // data for the widget by querying an `Engine`.
-export class QueryFlamegraph {
+export class QueryFlamegraph implements AsyncDisposable {
   private data?: FlamegraphQueryData;
-  private readonly selMonitor = new Monitor([() => this.state.state]);
   private readonly queryLimiter = new AsyncLimiter();
+  private readonly dependencies: ReadonlyArray<
+    SharedAsyncDisposable<AsyncDisposable>
+  >;
+  private lastAttrs?: QueryFlamegraphAttrs;
+  private monitor = new Monitor([
+    () => this.lastAttrs?.metrics,
+    () => this.lastAttrs?.state,
+  ]);
 
   constructor(
     private readonly trace: Trace,
-    private readonly metrics: ReadonlyArray<QueryFlamegraphMetric>,
-    private state: QueryFlamegraphState,
-  ) {}
+    dependencies: ReadonlyArray<AsyncDisposable> = [],
+  ) {
+    this.dependencies = dependencies.map((d) => SharedAsyncDisposable.wrap(d));
+  }
 
-  render() {
-    if (this.selMonitor.ifStateChanged()) {
-      const metric = assertExists(
-        this.metrics.find(
-          (x) => this.state.state.selectedMetricName === x.name,
-        ),
-      );
-      const engine = this.trace.engine;
-      const state = this.state;
+  async [Symbol.asyncDispose](): Promise<void> {
+    for (const dependency of this.dependencies ?? []) {
+      await dependency[Symbol.asyncDispose]?.();
+    }
+  }
+
+  render(attrs: QueryFlamegraphAttrs) {
+    const {metrics, state, onStateChange} = attrs;
+    this.lastAttrs = attrs;
+    if (this.monitor.ifStateChanged()) {
       this.data = undefined;
-      this.queryLimiter.schedule(async () => {
-        this.data = undefined;
-        this.data = await computeFlamegraphTree(engine, metric, state.state);
-      });
+      if (metrics && state) {
+        this.fetchData(metrics, state);
+      }
     }
     return m(Flamegraph, {
-      metrics: this.metrics,
+      metrics: metrics ?? [],
       data: this.data,
-      state: this.state.state,
-      onStateChange: (state) => {
-        this.state.state = state;
+      state: state ?? {
+        view: {kind: 'TOP_DOWN'},
+        selectedMetricName: '',
+        filters: [],
       },
+      onStateChange,
+    });
+  }
+
+  fetchData(
+    metrics: ReadonlyArray<QueryFlamegraphMetric>,
+    state: FlamegraphState,
+  ) {
+    const metric = assertExists(
+      metrics.find((x) => state.selectedMetricName === x.name),
+    );
+    const engine = this.trace.engine;
+    this.queryLimiter.schedule(async () => {
+      this.data = undefined;
+      // Clone all the dependencies to make sure the the are not dropped while
+      // this function is running, adding them to the trash to make sure they
+      // are disposed after this function returns, but note this won't
+      // actually drop the tables unless this class instances have also been
+      // disposed due to the SharedAsyncDisposable logic.
+      await using trash = new AsyncDisposableStack();
+      for (const dependency of this.dependencies ?? []) {
+        // If the dependency is disposed, it means that we have already ended
+        // up cleaning up the object so none of this matters. Just return.
+        if (dependency.isDisposed) {
+          return;
+        }
+        trash.use(dependency.clone());
+      }
+      this.data = await computeFlamegraphTree(engine, metric, state);
     });
   }
 }
@@ -192,6 +262,7 @@ async function computeFlamegraphTree(
     aggregatableProperties,
     optionalNodeActions,
     optionalRootActions,
+    optionalMarker,
   }: QueryFlamegraphMetric,
   {filters, view}: FlamegraphState,
 ): Promise<FlamegraphQueryData> {
@@ -222,7 +293,8 @@ async function computeFlamegraphTree(
   const matchingColumns = ['name', ...unaggCols];
   const matchExpr = (x: string) =>
     matchingColumns.map(
-      (c) => `(IFNULL(${c}, '') like '${makeSqlFilter(x)}' escape '\\')`,
+      (c) =>
+        `(IFNULL(${c}, '') like ${sqliteString(makeSqlFilter(x))} escape '\\')`,
     );
 
   const showStackFilter =
@@ -449,16 +521,42 @@ async function computeFlamegraphTree(
   const nodes = [];
   for (; it.valid(); it.next()) {
     const properties = new Map<string, FlamegraphPropertyDefinition>();
-    for (const a of [...agg, ...unagg]) {
+    for (const a of unagg) {
       const r = it.get(a.name);
       if (r !== null) {
+        const value = r as string;
         properties.set(a.name, {
           displayName: a.displayName,
-          value: r as string,
-          isVisible: a.isVisible ?? true,
+          value,
+          isVisible: a.isVisible ? a.isVisible(value) : true,
+          isAggregatable: false,
         });
       }
     }
+    for (const a of agg) {
+      const r = it.get(a.name);
+      if (r !== null) {
+        const value = r as string;
+        properties.set(a.name, {
+          displayName: a.displayName,
+          value,
+          isVisible: a.isVisible ? a.isVisible(value) : true,
+          isAggregatable: true,
+        });
+      }
+    }
+
+    // Evaluate marker
+    let marker: string | undefined;
+    if (
+      optionalMarker &&
+      optionalMarker.isVisible(
+        new Map([...properties].map(([k, v]) => [k, v.value])),
+      )
+    ) {
+      marker = optionalMarker.name;
+    }
+
     nodes.push({
       id: it.id,
       parentId: it.parentId,
@@ -470,6 +568,7 @@ async function computeFlamegraphTree(
       xStart: it.xStart,
       xEnd: it.xEnd,
       properties,
+      marker,
     });
     if (it.depth === 1) {
       postiveRootsValue += it.cumulativeValue;
@@ -496,10 +595,19 @@ async function computeFlamegraphTree(
 }
 
 function makeSqlFilter(x: string) {
-  if (x.startsWith('^') && x.endsWith('$')) {
-    return x.slice(1, -1);
+  const hasStart = x.startsWith('^');
+  const hasEnd = x.endsWith('$');
+  const pattern = x.slice(hasStart ? 1 : 0, hasEnd ? -1 : undefined);
+
+  if (hasStart && hasEnd) {
+    return pattern; // Exact match
+  } else if (hasStart) {
+    return `${pattern}%`; // Starts with
+  } else if (hasEnd) {
+    return `%${pattern}`; // Ends with
+  } else {
+    return `%${pattern}%`; // Contains
   }
-  return `%${x}%`;
 }
 
 function getPivotFilter(
@@ -518,8 +626,14 @@ function getPivotFilter(
 function computeGroupedAggExprs(agg: ReadonlyArray<AggQueryFlamegraphColumn>) {
   const aggFor = (x: AggQueryFlamegraphColumn) => {
     switch (x.mergeAggregation) {
-      case 'ONE_OR_NULL':
-        return `IIF(COUNT() = 1, ${x.name}, NULL) AS ${x.name}`;
+      case 'ONE_OR_SUMMARY':
+        return `
+          ${x.name} || IIF(
+            COUNT(DISTINCT ${x.name}) = 1,
+            '',
+            ' ' || ' and ' || cast_string!(COUNT(DISTINCT ${x.name})) || ' others'
+          ) AS ${x.name}
+        `;
       case 'SUM':
         return `SUM(${x.name}) AS ${x.name}`;
       case 'CONCAT_WITH_COMMA':

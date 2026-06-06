@@ -12,25 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import {defer, Deferred} from '../base/deferred';
-import {assertExists, assertTrue} from '../base/logging';
+import {defer, type Deferred} from '../base/deferred';
+import {assertExists, assertTrue} from '../base/assert';
 import {exists} from '../base/utils';
+import type {TraceChunk, TraceStream} from '../public/stream';
 
-const SLICE_SIZE = 32 * 1024 * 1024;
-
-// The object returned by TraceStream.readChunk() promise.
-export interface TraceChunk {
-  data: Uint8Array;
-  eof: boolean;
-  bytesRead: number;
-  bytesTotal: number;
-}
-
-// Base interface for loading trace data in chunks.
-// The caller has to call readChunk() until TraceChunk.eof == true.
-export interface TraceStream {
-  readChunk(): Promise<TraceChunk>;
-}
+export const TRACE_SLICE_SIZE = 32 * 1024 * 1024;
 
 // Loads a trace from a File object. For the "open file" use case.
 export class TraceFileStream implements TraceStream {
@@ -46,7 +33,10 @@ export class TraceFileStream implements TraceStream {
   }
 
   readChunk(): Promise<TraceChunk> {
-    const sliceEnd = Math.min(this.bytesRead + SLICE_SIZE, this.traceFile.size);
+    const sliceEnd = Math.min(
+      this.bytesRead + TRACE_SLICE_SIZE,
+      this.traceFile.size,
+    );
     const slice = this.traceFile.slice(this.bytesRead, sliceEnd);
     this.pendingRead = defer<TraceChunk>();
     this.reader.readAsArrayBuffer(slice);
@@ -92,8 +82,13 @@ export class TraceBufferStream implements TraceStream {
 
   readChunk(): Promise<TraceChunk> {
     assertTrue(this.bytesRead <= this.traceBuf.byteLength);
-    const len = Math.min(SLICE_SIZE, this.traceBuf.byteLength - this.bytesRead);
-    const data = new Uint8Array(this.traceBuf, this.bytesRead, len);
+    const len = Math.min(
+      TRACE_SLICE_SIZE,
+      this.traceBuf.byteLength - this.bytesRead,
+    );
+    const data = new Uint8Array(
+      this.traceBuf.slice(this.bytesRead, this.bytesRead + len),
+    );
     this.bytesRead += len;
     return Promise.resolve({
       data,
@@ -225,7 +220,7 @@ export class TraceMultipleFilesStream implements TraceStream {
         // Construct the 512-byte TAR header for the current file.
         const data = new Uint8Array(512);
         const name = this.traceFiles[this.index].name;
-        for (let i = 0; i < Math.max(name.length, 99); ++i) {
+        for (let i = 0; i < Math.min(name.length, 99); ++i) {
           data[i] = name.charCodeAt(i);
         }
         const size = this.traceFiles[this.index].size.toString(8);

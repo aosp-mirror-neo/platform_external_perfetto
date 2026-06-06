@@ -1169,6 +1169,210 @@ class JsonParser(TestSuite):
           "write",1750244461563845000,167000,"write","legacy_async_process_slice"
         """))
 
+  def test_json_sort_index_hints(self):
+    return DiffTestBlueprint(
+        trace=Json('''[
+          {
+            "ph": "M",
+            "pid": 30,
+            "tid": 0,
+            "ts": 100,
+            "name": "process_sort_index",
+            "cat": "__metadata",
+            "args": { "sort_index": -2 }
+          },
+          {
+            "ph": "M",
+            "pid": 30,
+            "tid": 31,
+            "ts": 110,
+            "name": "thread_sort_index",
+            "cat": "__metadata",
+            "args": { "sort_index": 5 }
+          },
+          {
+            "ph": "M",
+            "pid": 40,
+            "tid": 0,
+            "ts": 120,
+            "name": "process_sort_index",
+            "cat": "__metadata",
+            "args": { "sort_index": 10 }
+          },
+          {
+            "ph": "X",
+            "pid": 30,
+            "tid": 31,
+            "ts": 200,
+            "dur": 100,
+            "name": "Event1"
+          }
+        ]'''),
+        query='''
+          SELECT
+            process.pid,
+            thread.tid,
+            extract_arg(process.arg_set_id, 'process_sort_index_hint') as process_hint,
+            extract_arg(thread.arg_set_id, 'thread_sort_index_hint') as thread_hint
+          FROM thread
+          JOIN process USING (upid)
+          ORDER BY process.pid, thread.tid
+        ''',
+        out=Csv("""
+          "pid","tid","process_hint","thread_hint"
+          0,0,"[NULL]","[NULL]"
+          30,30,-2,"[NULL]"
+          30,31,-2,5
+          40,40,10,"[NULL]"
+        """))
+
+  def test_json_sort_index_ordering(self):
+    return DiffTestBlueprint(
+        trace=Json('''[
+          {
+            "ph": "M",
+            "pid": 10,
+            "tid": 10,
+            "ts": 100,
+            "name": "process_sort_index",
+            "cat": "__metadata",
+            "args": { "sort_index": 100 }
+          },
+          {
+            "ph": "M",
+            "pid": 20,
+            "tid": 20,
+            "ts": 110,
+            "name": "process_sort_index",
+            "cat": "__metadata",
+            "args": { "sort_index": 50 }
+          },
+          {
+            "ph": "M",
+            "pid": 30,
+            "tid": 30,
+            "ts": 120,
+            "name": "process_sort_index",
+            "cat": "__metadata",
+            "args": { "sort_index": 200 }
+          },
+          {
+            "ph": "M",
+            "pid": 40,
+            "tid": 40,
+            "ts": 130,
+            "name": "process_sort_index",
+            "cat": "__metadata",
+            "args": { "sort_index": -5 }
+          },
+          {
+            "ph": "M",
+            "pid": 10,
+            "tid": 11,
+            "ts": 200,
+            "name": "thread_sort_index",
+            "cat": "__metadata",
+            "args": { "sort_index": 10 }
+          },
+          {
+            "ph": "M",
+            "pid": 10,
+            "tid": 12,
+            "ts": 210,
+            "name": "thread_sort_index",
+            "cat": "__metadata",
+            "args": { "sort_index": 20 }
+          },
+          {
+            "ph": "M",
+            "pid": 10,
+            "tid": 13,
+            "ts": 220,
+            "name": "thread_sort_index",
+            "cat": "__metadata",
+            "args": { "sort_index": 5 }
+          },
+          {
+            "ph": "M",
+            "pid": 10,
+            "tid": 14,
+            "ts": 230,
+            "name": "thread_sort_index",
+            "cat": "__metadata",
+            "args": { "sort_index": -3 }
+          },
+          {
+            "ph": "X",
+            "pid": 10,
+            "tid": 11,
+            "ts": 1000,
+            "dur": 100,
+            "name": "Event1"
+          },
+          {
+            "ph": "X",
+            "pid": 20,
+            "tid": 20,
+            "ts": 2000,
+            "dur": 100,
+            "name": "Event2"
+          },
+          {
+            "ph": "X",
+            "pid": 30,
+            "tid": 30,
+            "ts": 3000,
+            "dur": 100,
+            "name": "Event3"
+          },
+          {
+            "ph": "X",
+            "pid": 40,
+            "tid": 40,
+            "ts": 4000,
+            "dur": 100,
+            "name": "Event4"
+          }
+        ]'''),
+        query='''
+          WITH process_ordering AS (
+            SELECT
+              process.pid,
+              ifnull(extract_arg(process.arg_set_id, 'process_sort_index_hint'), 0) as process_hint
+            FROM process
+            ORDER BY
+              process_hint asc,
+              process.pid asc
+          ),
+          thread_ordering AS (
+            SELECT
+              thread.tid,
+              thread.upid,
+              ifnull(extract_arg(thread.arg_set_id, 'thread_sort_index_hint'), 0) as thread_hint
+            FROM thread
+            WHERE upid = (SELECT upid FROM process WHERE pid = 10)
+            ORDER BY
+              thread_hint asc,
+              thread.tid asc
+          )
+          SELECT 'process' as type, pid as id, process_hint as hint FROM process_ordering
+          UNION ALL
+          SELECT 'thread' as type, tid as id, thread_hint as hint FROM thread_ordering
+        ''',
+        out=Csv("""
+          "type","id","hint"
+          "process",40,-5
+          "process",0,0
+          "process",20,50
+          "process",10,100
+          "process",30,200
+          "thread",14,-3
+          "thread",10,0
+          "thread",13,5
+          "thread",11,10
+          "thread",12,20
+        """))
+
   def test_json_pid_tid_zero(self):
     return DiffTestBlueprint(
         trace=Json('''
@@ -1413,4 +1617,218 @@ class JsonParser(TestSuite):
           "startRoutine",1000,1000
           "02 03 ",2000,2000
           "Routine Identifier",2000,2000
+        """))
+
+  def test_json_thread_state(self):
+    return DiffTestBlueprint(
+        trace=Json('''
+          {
+            "traceEvents": [
+              {
+                "name": "process_name",
+                "ph": "M",
+                "pid": 100,
+                "args": {"name": "TestProcess"}
+              },
+              {
+                "name": "thread_name",
+                "ph": "M",
+                "pid": 100,
+                "tid": 101,
+                "args": {"name": "TestThread"}
+              },
+              {
+                "name": "Running",
+                "cat": "thread_state",
+                "ph": "T",
+                "ts": 1000,
+                "dur": 5000,
+                "pid": 100,
+                "tid": 101,
+                "args": {
+                  "cpu": 0
+                }
+              },
+              {
+                "name": "S",
+                "cat": "thread_state",
+                "ph": "T",
+                "ts": 6000,
+                "dur": 10000,
+                "pid": 100,
+                "tid": 101,
+                "args": {
+                  "io_wait": 0
+                }
+              },
+              {
+                "name": "D",
+                "cat": "thread_state",
+                "ph": "T",
+                "ts": 16000,
+                "dur": 8000,
+                "pid": 100,
+                "tid": 101,
+                "args": {
+                  "io_wait": 1,
+                  "blocked_function": "wait_on_page_locked"
+                }
+              },
+              {
+                "name": "R",
+                "cat": "thread_state",
+                "ph": "T",
+                "ts": 24000,
+                "dur": 2000,
+                "pid": 100,
+                "tid": 101
+              },
+              {
+                "name": "Running",
+                "cat": "thread_state",
+                "ph": "T",
+                "ts": 26000,
+                "dur": 4000,
+                "pid": 100,
+                "tid": 101,
+                "args": {
+                  "cpu": 1
+                }
+              }
+            ]
+          }
+        '''),
+        query='''
+          SELECT
+            ts.ts,
+            ts.dur,
+            ts.state,
+            ts.io_wait,
+            ts.blocked_function,
+            thread.tid,
+            process.pid
+          FROM thread_state ts
+          JOIN thread USING (utid)
+          JOIN process USING (upid)
+          ORDER BY ts.ts
+        ''',
+        out=Csv("""
+        "ts","dur","state","io_wait","blocked_function","tid","pid"
+        1000000,5000000,"Running","[NULL]","[NULL]",101,100
+        6000000,10000000,"S",0,"[NULL]",101,100
+        16000000,8000000,"D",1,"wait_on_page_locked",101,100
+        24000000,2000000,"R","[NULL]","[NULL]",101,100
+        26000000,4000000,"Running","[NULL]","[NULL]",101,100
+        """))
+
+  def test_json_thread_state_sched(self):
+    return DiffTestBlueprint(
+        trace=Json('''
+          {
+            "traceEvents": [
+              {
+                "name": "process_name",
+                "ph": "M",
+                "pid": 100,
+                "args": {"name": "TestProcess"}
+              },
+              {
+                "name": "thread_name",
+                "ph": "M",
+                "pid": 100,
+                "tid": 101,
+                "args": {"name": "TestThread"}
+              },
+              {
+                "name": "Running",
+                "cat": "thread_state",
+                "ph": "T",
+                "ts": 1000,
+                "dur": 5000,
+                "pid": 100,
+                "tid": 101,
+                "args": {
+                  "cpu": 0
+                }
+              },
+              {
+                "name": "S",
+                "cat": "thread_state",
+                "ph": "T",
+                "ts": 6000,
+                "dur": 10000,
+                "pid": 100,
+                "tid": 101,
+                "args": {
+                  "io_wait": 0
+                }
+              },
+              {
+                "name": "Running",
+                "cat": "thread_state",
+                "ph": "T",
+                "ts": 26000,
+                "dur": 4000,
+                "pid": 100,
+                "tid": 101,
+                "args": {
+                  "cpu": 1
+                }
+              }
+            ]
+          }
+        '''),
+        query='''
+          SELECT
+            sched.ts,
+            sched.dur,
+            cpu.cpu,
+            thread.tid,
+            process.pid
+          FROM sched
+          JOIN thread USING (utid)
+          JOIN process USING (upid)
+          JOIN cpu USING (ucpu)
+          ORDER BY sched.ts
+        ''',
+        out=Csv("""
+        "ts","dur","cpu","tid","pid"
+        1000000,5000000,0,101,100
+        26000000,4000000,1,101,100
+        """))
+
+  def test_json_metadata_missing_or_invalid_ts(self):
+    return DiffTestBlueprint(
+        trace=Json('''
+          [
+            {
+              "ph": "M",
+              "pid": 100,
+              "name": "process_name",
+              "args": { "name": "MissingTs" }
+            },
+            {
+              "ph": "M",
+              "pid": 101,
+              "ts": null,
+              "name": "process_name",
+              "args": { "name": "NullTs" }
+            },
+            {
+              "ph": "M",
+              "pid": 102,
+              "ts": "invalid",
+              "name": "process_name",
+              "args": { "name": "InvalidTs" }
+            }
+          ]
+        '''),
+        query='''
+          SELECT pid, name FROM process WHERE name IS NOT NULL ORDER BY pid
+        ''',
+        out=Csv("""
+          "pid","name"
+          100,"MissingTs"
+          101,"NullTs"
+          102,"InvalidTs"
         """))

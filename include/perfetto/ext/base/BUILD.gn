@@ -18,20 +18,28 @@ source_set("base") {
   sources = [
     "android_utils.h",
     "base64.h",
+    "bits.h",
     "circular_queue.h",
     "clock_snapshots.h",
     "container_annotations.h",
+    "cpu_info.h",
+    "cpu_info_features_allowlist.h",
     "crash_keys.h",
     "ctrl_c_handler.h",
+    "dynamic_string_writer.h",
     "endian.h",
     "event_fd.h",
     "file_utils.h",
     "flags.h",
     "flat_hash_map.h",
+    "flat_hash_map_v1.h",
     "fnv_hash.h",
     "getopt.h",
     "getopt_compat.h",
     "hash.h",
+    "intrusive_list.h",
+    "intrusive_tree.h",
+    "lock_free_task_runner.h",
     "metatrace.h",
     "metatrace_events.h",
     "murmur_hash.h",
@@ -40,6 +48,7 @@ source_set("base") {
     "periodic_task.h",
     "pipe.h",
     "platform.h",
+    "rt_mutex.h",
     "scoped_file.h",
     "scoped_mmap.h",
     "scoped_sched_boost.h",
@@ -51,7 +60,6 @@ source_set("base") {
     "string_utils.h",
     "string_view.h",
     "string_view_splitter.h",
-    "string_writer.h",
     "subprocess.h",
     "sys_types.h",
     "temp_file.h",
@@ -78,6 +86,10 @@ source_set("base") {
   }
   public_configs = [ "../../../../gn:asan_instrumentation" ]
   public_deps = [ "../../base" ]
+}
+
+source_set("regex") {
+  sources = [ "regex.h" ]
 }
 
 source_set("version") {

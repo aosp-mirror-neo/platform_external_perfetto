@@ -12,15 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import {Trace} from '../../public/trace';
-import {PerfettoPlugin} from '../../public/plugin';
+import type {Trace} from '../../public/trace';
+import type {PerfettoPlugin} from '../../public/plugin';
+import {addDebugCounterTrack} from '../../components/tracks/debug_tracks';
 import * as cameraConstants from './googleCameraConstants';
 
 export default class implements PerfettoPlugin {
   static readonly id = 'com.google.android.GoogleCamera';
   async onTraceLoad(ctx: Trace): Promise<void> {
     ctx.commands.registerCommand({
-      id: 'com.google.android.GoogleCamera#LoadGoogleCameraStartupView',
+      id: 'com.google.android.LoadGoogleCameraStartupView',
       name: 'Load google camera startup view',
       callback: () => {
         this.loadGCAStartupView(ctx);
@@ -28,19 +29,25 @@ export default class implements PerfettoPlugin {
     });
 
     ctx.commands.registerCommand({
-      id: 'com.google.android.GoogleCamera#PinCameraRelatedTracks',
+      id: 'com.google.android.PinCameraRelatedTracks',
       name: 'Pin camera related tracks',
-      callback: (trackNames) => {
-        trackNames = prompt(
+      callback: async () => {
+        const promptResult = await ctx.omnibox.prompt(
           'List of additional track names that you would like to pin separated by commas',
-          '',
         );
-        const trackNameList = trackNames.split(',').map(function (
-          item: string,
-        ) {
-          return item.trim();
-        });
+        const rawTrackNames = promptResult ?? '';
+        const trackNameList = rawTrackNames
+          .split(',')
+          .map((item) => item.trim());
         this.pinTracks(ctx, trackNameList);
+      },
+    });
+
+    ctx.commands.registerCommand({
+      id: 'com.google.android.AddGoogleCameraMemoryTracks',
+      name: 'Add GoogleCamera memory tracks',
+      callback: () => {
+        this.addGoogleCameraMemoryTracks(ctx);
       },
     });
   }
@@ -51,12 +58,50 @@ export default class implements PerfettoPlugin {
   }
 
   private pinTracks(ctx: Trace, trackNames: ReadonlyArray<string>) {
-    ctx.workspace.flatTracks.forEach((track) => {
+    ctx.currentWorkspace.flatTracks.forEach((track) => {
       trackNames.forEach((trackName) => {
         if (track.name.match(trackName)) {
           track.pin();
         }
       });
     });
+  }
+
+  private async addGoogleCameraMemoryTracks(ctx: Trace) {
+    await ctx.engine.query('INCLUDE PERFETTO MODULE pixel.camera;');
+
+    const memoryTracks = [
+      {
+        col: 'gca_rss',
+        name: 'GoogleCamera RSS',
+      },
+      {
+        col: 'hal_rss',
+        name: 'Camera HAL RSS',
+      },
+      {
+        col: 'cameraserver_rss',
+        name: 'CameraServer RSS',
+      },
+      {
+        col: 'dma',
+        name: 'DMABUF',
+      },
+      {
+        col: 'rss_and_dma',
+        name: 'Total Camera RSS + DMABUF',
+      },
+    ] as const;
+
+    for (const t of memoryTracks) {
+      await addDebugCounterTrack({
+        trace: ctx,
+        data: {
+          sqlSource: `SELECT ts, ${t.col} AS value FROM pixel_camera_memory_span`,
+          columns: ['ts', 'value'],
+        },
+        title: t.name,
+      });
+    }
   }
 }

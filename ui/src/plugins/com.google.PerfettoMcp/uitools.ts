@@ -12,14 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import {McpServer} from '@modelcontextprotocol/sdk/server/mcp';
+import type {ToolRegistry} from './tool_registry';
 import {z} from 'zod';
-import {addQueryResultsTab} from '../../components/query_table/query_result_tab';
-import {Trace} from '../../public/trace';
+import type {Trace} from '../../public/trace';
+import QueryPagePlugin from '../dev.perfetto.QueryPage';
 import {Time} from '../../base/time';
-import {assertTrue} from '../../base/logging';
+import {assertTrue} from '../../base/assert';
 
-export function registerUiTools(server: McpServer, ctxt: Trace) {
+export function registerUiTools(server: ToolRegistry, ctxt: Trace) {
   server.tool(
     'show-perfetto-sql-view',
     `Shows a SQL query in the Perfetto SQL view.`,
@@ -28,7 +28,7 @@ export function registerUiTools(server: McpServer, ctxt: Trace) {
       viewName: z.string(),
     },
     async ({query, viewName}) => {
-      addQueryResultsTab(ctxt, {
+      ctxt.plugins.getPlugin(QueryPagePlugin).addQueryResultsTab({
         query: query,
         title: viewName,
       });
@@ -69,9 +69,10 @@ export function registerUiTools(server: McpServer, ctxt: Trace) {
         const endTime = BigInt(timeSpan.endTime);
         assertTrue(startTime >= ctxt.traceInfo.start);
         assertTrue(endTime <= ctxt.traceInfo.end);
-        ctxt.timeline.setViewportTime(
+        ctxt.timeline.panSpanIntoView(
           Time.fromRaw(startTime),
           Time.fromRaw(endTime),
+          {align: 'zoom'},
         );
       }
       if (focus) {

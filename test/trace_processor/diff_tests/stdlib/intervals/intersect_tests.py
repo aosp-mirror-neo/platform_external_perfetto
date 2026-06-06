@@ -822,24 +822,27 @@ class IntervalsIntersect(TestSuite):
         query="""
         INCLUDE PERFETTO MODULE intervals.intersect;
 
-        SELECT * FROM _interval_intersect!(
+        SELECT ts, dur, thread.name AS thread_name, cpu
+        FROM _interval_intersect!(
           ((SELECT id, ts, dur, utid, cpu FROM sched WHERE dur > 0 LIMIT 10),
           (SELECT id, ts, dur, utid, cpu FROM sched WHERE dur > 0 LIMIT 10)),
           (utid, cpu)
-        );
+        )
+        JOIN thread USING (utid)
+        ORDER BY ts;
         """,
         out=Csv("""
-        "ts","dur","id_0","id_1","utid","cpu"
-        70730062200,125364,0,0,1,0
-        70730187564,20297242,1,1,0,0
-        70731483398,24583,9,9,10,3
-        70731458606,24792,8,8,9,3
-        70731393294,42396,5,5,6,3
-        70731435690,22916,6,6,7,3
-        70731161731,35000,3,3,4,3
-        70731196731,196563,4,4,5,3
-        70731438502,55261,7,7,8,6
-        70731135898,25833,2,2,2,3
+        "ts","dur","thread_name","cpu"
+        70730062200,125364,"logd.klogd",0
+        70730187564,20297242,"swapper",0
+        70731135898,25833,"kworker/3:1",3
+        70731161731,35000,"atrace",3
+        70731196731,196563,"logd.writer",3
+        70731393294,42396,"traced_probes0",3
+        70731435690,22916,"traced_probes7",3
+        70731438502,55261,"kworker/u16:12",6
+        70731458606,24792,"traced_probes6",3
+        70731483398,24583,"traced_probes5",3
         """))
 
   def test_sanity_single_partitions(self):
@@ -848,24 +851,27 @@ class IntervalsIntersect(TestSuite):
         query="""
         INCLUDE PERFETTO MODULE intervals.intersect;
 
-        SELECT * FROM _interval_intersect!(
+        SELECT ts, dur, thread.name AS thread_name
+        FROM _interval_intersect!(
           ((SELECT id, ts, dur, utid, cpu FROM sched WHERE dur > 0 LIMIT 10),
           (SELECT id, ts, dur, utid, cpu FROM sched WHERE dur > 0 LIMIT 10)),
           (utid)
-        );
+        )
+        JOIN thread USING (utid)
+        ORDER BY ts;
         """,
         out=Csv("""
-        "ts","dur","id_0","id_1","utid"
-        70731458606,24792,8,8,9
-        70731161731,35000,3,3,4
-        70731393294,42396,5,5,6
-        70730187564,20297242,1,1,0
-        70731135898,25833,2,2,2
-        70731438502,55261,7,7,8
-        70731483398,24583,9,9,10
-        70731196731,196563,4,4,5
-        70731435690,22916,6,6,7
-        70730062200,125364,0,0,1
+        "ts","dur","thread_name"
+        70730062200,125364,"logd.klogd"
+        70730187564,20297242,"swapper"
+        70731135898,25833,"kworker/3:1"
+        70731161731,35000,"atrace"
+        70731196731,196563,"logd.writer"
+        70731393294,42396,"traced_probes0"
+        70731435690,22916,"traced_probes7"
+        70731438502,55261,"kworker/u16:12"
+        70731458606,24792,"traced_probes6"
+        70731483398,24583,"traced_probes5"
         """))
 
   def test_sanity_multiple_tables_and_partitions(self):
@@ -874,27 +880,30 @@ class IntervalsIntersect(TestSuite):
         query="""
         INCLUDE PERFETTO MODULE intervals.intersect;
 
-        SELECT * FROM _interval_intersect!(
+        SELECT ts, dur, thread.name AS thread_name, cpu
+        FROM _interval_intersect!(
           (
             (SELECT id, ts, dur, utid, cpu FROM sched WHERE dur > 0 LIMIT 10),
             (SELECT id, ts, dur, utid, cpu FROM sched WHERE dur > 0 LIMIT 10),
             (SELECT id, ts, dur, utid, cpu FROM sched WHERE dur > 0 LIMIT 10)
           ),
           (utid, cpu)
-        );
+        )
+        JOIN thread USING (utid)
+        ORDER BY ts;
         """,
         out=Csv("""
-        "ts","dur","id_0","id_1","id_2","utid","cpu"
-        70730062200,125364,0,0,0,1,0
-        70730187564,20297242,1,1,1,0,0
-        70731483398,24583,9,9,9,10,3
-        70731458606,24792,8,8,8,9,3
-        70731393294,42396,5,5,5,6,3
-        70731435690,22916,6,6,6,7,3
-        70731161731,35000,3,3,3,4,3
-        70731196731,196563,4,4,4,5,3
-        70731438502,55261,7,7,7,8,6
-        70731135898,25833,2,2,2,2,3
+        "ts","dur","thread_name","cpu"
+        70730062200,125364,"logd.klogd",0
+        70730187564,20297242,"swapper",0
+        70731135898,25833,"kworker/3:1",3
+        70731161731,35000,"atrace",3
+        70731196731,196563,"logd.writer",3
+        70731393294,42396,"traced_probes0",3
+        70731435690,22916,"traced_probes7",3
+        70731438502,55261,"kworker/u16:12",6
+        70731458606,24792,"traced_probes6",3
+        70731483398,24583,"traced_probes5",3
         """))
 
   def test_multiple_tables_against_ii(self):
@@ -1051,4 +1060,326 @@ class IntervalsIntersect(TestSuite):
         """,
         out=Csv("""
         "ts","dur","id_0","id_1"
+        """))
+
+  def test_string_partition_columns(self):
+    return DiffTestBlueprint(
+        trace=TextProto(""),
+        query="""
+        INCLUDE PERFETTO MODULE intervals.intersect;
+
+        CREATE PERFETTO TABLE A AS
+          WITH data(id, ts, dur, process_name, thread_name) AS (
+            VALUES
+            (0, 1, 5, 'proc1', 'thread1'),
+            (1, 2, 4, 'proc1', 'thread2'),
+            (2, 10, 5, 'proc2', 'thread1')
+          )
+          SELECT * FROM data;
+
+        CREATE PERFETTO TABLE B AS
+          WITH data(id, ts, dur, process_name, thread_name) AS (
+            VALUES
+            (10, 0, 3, 'proc1', 'thread1'),
+            (11, 4, 4, 'proc1', 'thread1'),
+            (12, 3, 5, 'proc1', 'thread2'),
+            (13, 11, 3, 'proc2', 'thread1')
+          )
+          SELECT * FROM data;
+
+        SELECT ts, dur, process_name, thread_name
+        FROM _interval_intersect!((A, B), (process_name, thread_name))
+        ORDER BY ts, process_name, thread_name;
+        """,
+        out=Csv("""
+        "ts","dur","process_name","thread_name"
+        1,2,"proc1","thread1"
+        3,3,"proc1","thread2"
+        4,2,"proc1","thread1"
+        11,3,"proc2","thread1"
+        """))
+
+  def test_string_partition_single_column(self):
+    return DiffTestBlueprint(
+        trace=TextProto(""),
+        query="""
+        INCLUDE PERFETTO MODULE intervals.intersect;
+
+        CREATE PERFETTO TABLE A AS
+          WITH data(id, ts, dur, name) AS (
+            VALUES
+            (0, 1, 5, 'alpha'),
+            (1, 2, 4, 'beta'),
+            (2, 10, 5, 'gamma')
+          )
+          SELECT * FROM data;
+
+        CREATE PERFETTO TABLE B AS
+          WITH data(id, ts, dur, name) AS (
+            VALUES
+            (10, 0, 3, 'alpha'),
+            (11, 4, 4, 'alpha'),
+            (12, 3, 5, 'beta'),
+            (13, 11, 3, 'gamma')
+          )
+          SELECT * FROM data;
+
+        SELECT ts, dur, name
+        FROM _interval_intersect!((A, B), (name))
+        ORDER BY ts, name;
+        """,
+        out=Csv("""
+        "ts","dur","name"
+        1,2,"alpha"
+        3,3,"beta"
+        4,2,"alpha"
+        11,3,"gamma"
+        """))
+
+  def test_counter_intervals_with_interval_intersect(self):
+    return DiffTestBlueprint(
+        trace=TextProto(""),
+        #      0 1 2 3 4 5 6 7 8
+        # Counter: * - * - * - * - * (counter values at timestamps, no dur)
+        # Slices:  - - - X X X - - - (slice with ts=3, dur=3)
+        # Result:  _ _ _ X X X _ _ _ (intersection of counter intervals with slice)
+        query="""
+        INCLUDE PERFETTO MODULE counters.intervals;
+        INCLUDE PERFETTO MODULE intervals.intersect;
+
+        CREATE PERFETTO TABLE counter_data AS
+          WITH data(id, ts, track_id, value) AS (
+            VALUES
+            (0, 0, 1, 10),
+            (1, 2, 1, 20),
+            (2, 4, 1, 30),
+            (3, 6, 1, 40),
+            (4, 8, 1, 50)
+          )
+          SELECT * FROM data;
+
+        CREATE PERFETTO TABLE slice_data AS
+          WITH data(id, ts, dur) AS (
+            VALUES
+            (0, 3, 3)
+          )
+          SELECT * FROM data;
+
+        CREATE PERFETTO TABLE counter_with_dur AS
+        SELECT * FROM counter_leading_intervals!(counter_data)
+        WHERE dur >= 0;
+
+        SELECT ii.ts, ii.dur, counter_with_dur.value
+        FROM _interval_intersect!((counter_with_dur, slice_data), ())  ii
+        JOIN counter_with_dur ON ii.id_0 = counter_with_dur.id
+        ORDER BY ii.ts;
+        """,
+        out=Csv("""
+        "ts","dur","value"
+        3,1,20.000000
+        4,2,30.000000
+        """))
+
+  def test_multiple_counter_tracks_with_interval_intersect(self):
+    return DiffTestBlueprint(
+        trace=TextProto(""),
+        query="""
+        INCLUDE PERFETTO MODULE counters.intervals;
+        INCLUDE PERFETTO MODULE intervals.intersect;
+
+        CREATE PERFETTO TABLE counter_data AS
+          WITH data(id, ts, track_id, value) AS (
+            VALUES
+            (0, 0, 1, 100),
+            (1, 5, 1, 200),
+            (2, 0, 2, 10),
+            (3, 5, 2, 20),
+            (4, 10, 1, 300),
+            (5, 10, 2, 30)
+          )
+          SELECT * FROM data;
+
+        CREATE PERFETTO TABLE slice_data AS
+          WITH data(id, ts, dur) AS (
+            VALUES
+            (0, 2, 6)
+          )
+          SELECT * FROM data;
+
+        CREATE PERFETTO TABLE counter_with_dur AS
+        SELECT * FROM counter_leading_intervals!(counter_data)
+        WHERE dur >= 0;
+
+        SELECT ii.ts, ii.dur, counter_with_dur.track_id, counter_with_dur.value
+        FROM _interval_intersect!((counter_with_dur, slice_data), ())  ii
+        JOIN counter_with_dur ON ii.id_0 = counter_with_dur.id
+        ORDER BY ii.ts, counter_with_dur.track_id;
+        """,
+        out=Csv("""
+        "ts","dur","track_id","value"
+        2,3,1,100.000000
+        2,3,2,10.000000
+        5,3,1,200.000000
+        5,3,2,20.000000
+        """))
+
+  def test_counter_intervals_partitioned_intersect(self):
+    return DiffTestBlueprint(
+        trace=TextProto(""),
+        query="""
+        INCLUDE PERFETTO MODULE counters.intervals;
+        INCLUDE PERFETTO MODULE intervals.intersect;
+
+        CREATE PERFETTO TABLE counter_data AS
+          WITH data(id, ts, track_id, value) AS (
+            VALUES
+            (0, 0, 1, 100),
+            (1, 5, 1, 200),
+            (2, 0, 2, 10),
+            (3, 5, 2, 20),
+            (4, 10, 1, 300),
+            (5, 10, 2, 30)
+          )
+          SELECT * FROM data;
+
+        CREATE PERFETTO TABLE slice_data AS
+          WITH data(id, ts, dur, track_id) AS (
+            VALUES
+            (0, 2, 6, 1)
+          )
+          SELECT * FROM data;
+
+        CREATE PERFETTO TABLE counter_with_dur AS
+        SELECT * FROM counter_leading_intervals!(counter_data)
+        WHERE dur >= 0;
+
+        SELECT ii.ts, ii.dur, ii.track_id, counter_with_dur.value
+        FROM _interval_intersect!((counter_with_dur, slice_data), (track_id))  ii
+        JOIN counter_with_dur ON ii.id_0 = counter_with_dur.id
+        ORDER BY ii.ts;
+        """,
+        out=Csv("""
+        "ts","dur","track_id","value"
+        2,3,1,100.000000
+        5,3,1,200.000000
+        """))
+
+  def test_interval_intersect_with_custom_column_names(self):
+    return DiffTestBlueprint(
+        trace=TextProto(""),
+        #      0 1 2 3 4 5 6 7
+        # A:   _ - - - - - - _
+        # B:   - - _ - - _ - -
+        # res: _ - _ - - _ - _
+        query="""
+        INCLUDE PERFETTO MODULE intervals.intersect;
+
+        CREATE PERFETTO TABLE A AS
+          WITH data(row_id, start_ts, duration) AS (
+            VALUES
+            (0, 1, 6)
+          )
+          SELECT * FROM data;
+
+        CREATE PERFETTO TABLE B AS
+          WITH data(event_id, begin_time, length) AS (
+            VALUES
+            (0, 0, 2),
+            (1, 3, 2),
+            (2, 6, 2)
+          )
+          SELECT * FROM data;
+
+        SELECT ts, dur, id_0, id_1
+        FROM _interval_intersect_with_col_names!(
+          A, row_id, start_ts, duration,
+          B, event_id, begin_time, length,
+          ()
+        )
+        ORDER BY ts;
+        """,
+        out=Csv("""
+        "ts","dur","id_0","id_1"
+        1,1,0,0
+        3,2,0,1
+        6,1,0,2
+        """))
+
+  def test_interval_intersect_with_custom_column_names_and_partition(self):
+    return DiffTestBlueprint(
+        trace=TextProto(""),
+        query="""
+        INCLUDE PERFETTO MODULE intervals.intersect;
+
+        CREATE PERFETTO TABLE A AS
+          WITH data(row_id, start_ts, duration, category) AS (
+            VALUES
+            (0, 1, 5, 'alpha'),
+            (1, 2, 4, 'beta'),
+            (2, 10, 5, 'gamma')
+          )
+          SELECT * FROM data;
+
+        CREATE PERFETTO TABLE B AS
+          WITH data(event_id, begin_time, len, category) AS (
+            VALUES
+            (10, 0, 3, 'alpha'),
+            (11, 4, 4, 'alpha'),
+            (12, 3, 5, 'beta'),
+            (13, 11, 3, 'gamma')
+          )
+          SELECT * FROM data;
+
+        SELECT ts, dur, category
+        FROM _interval_intersect_with_col_names!(
+          A, row_id, start_ts, duration,
+          B, event_id, begin_time, len,
+          (category)
+        )
+        ORDER BY ts, category;
+        """,
+        out=Csv("""
+        "ts","dur","category"
+        1,2,"alpha"
+        3,3,"beta"
+        4,2,"alpha"
+        11,3,"gamma"
+        """))
+
+  def test_interval_intersect_with_column_name_conflict(self):
+    return DiffTestBlueprint(
+        trace=TextProto(""),
+        # Test that we can use a different column even when 'ts' exists
+        query="""
+        INCLUDE PERFETTO MODULE intervals.intersect;
+
+        CREATE PERFETTO TABLE A AS
+          WITH data(row_id, ts, start_time, duration) AS (
+            VALUES
+            (1, 999, 100, 50),
+            (2, 999, 120, 60)
+          )
+          SELECT * FROM data;
+
+        CREATE PERFETTO TABLE B AS
+          WITH data(event_id, ts, begin_time, len) AS (
+            VALUES
+            (10, 888, 110, 30),
+            (11, 888, 150, 20)
+          )
+          SELECT * FROM data;
+
+        SELECT ts, dur, id_0, id_1
+        FROM _interval_intersect_with_col_names!(
+          A, row_id, start_time, duration,
+          B, event_id, begin_time, len,
+          ()
+        )
+        ORDER BY ts;
+        """,
+        out=Csv("""
+        "ts","dur","id_0","id_1"
+        110,30,1,10
+        120,20,2,10
+        150,20,2,11
         """))

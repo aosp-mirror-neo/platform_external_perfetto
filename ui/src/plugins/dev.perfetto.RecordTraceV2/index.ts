@@ -12,35 +12,59 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import {App} from '../../public/app';
-import {PerfettoPlugin} from '../../public/plugin';
+import './styles.scss';
+import type {App} from '../../public/app';
+import type {PerfettoPlugin} from '../../public/plugin';
 import {AdbWebsocketTargetProvider} from './adb/websocket/adb_websocket_target_provider';
 import {AdbWebusbTargetProvider} from './adb/webusb/adb_webusb_target_provider';
 import {ChromeExtensionTargetProvider} from './chrome/chrome_extension_target_provider';
 import {advancedRecordSection} from './pages/advanced';
 import {androidRecordSection} from './pages/android';
+import {perfettoSDKRecordSection} from './pages/perfetto_sdk';
 import {bufferConfigPage} from './pages/buffer_config_page';
 import {chromeRecordSection} from './pages/chrome';
-import {instructionsPage} from './pages/instructions_page';
 import {cpuRecordSection} from './pages/cpu';
 import {gpuRecordSection} from './pages/gpu';
+import {instructionsPage} from './pages/instructions_page';
 import {memoryRecordSection} from './pages/memory';
 import {powerRecordSection} from './pages/power';
 import {RecordPageV2} from './pages/record_page';
 import {stackSamplingRecordSection} from './pages/stack_sampling';
+import {networkRecordSection} from './pages/network';
 import {targetSelectionPage} from './pages/target_selection_page';
 import {RecordingManager} from './recording_manager';
 import {TracedWebsocketTargetProvider} from './traced_over_websocket/traced_websocket_provider';
-import {savedConfigsPage} from './pages/saved_configs';
 import {WebDeviceProxyTargetProvider} from './adb/web_device_proxy/wdp_target_provider';
 import m from 'mithril';
+import z from 'zod';
+import {setTracedSocket} from './adb/adb_tracing_session';
+
 export default class implements PerfettoPlugin {
   static readonly id = 'dev.perfetto.RecordTraceV2';
   private static recordingMgr?: RecordingManager;
 
   static onActivate(app: App) {
+    const tracedSetting = app.settings.register({
+      id: 'dev.perfetto.TracedConsumerSocketAddress',
+      name: 'Traced socket address',
+      description: `The recording plugin communicates with traced using a socket. This setting specifies the address the UI connects to.
+      To use a socket in the abstract namespace, prefix its name with "@".`,
+      schema: z.string(),
+      defaultValue: '/dev/socket/traced_consumer',
+      requiresReload: true,
+    });
+
+    // This sets global state, which is typically frowned upon as it introduces
+    // an implicit ordering dependency between this plugin and any other plugins
+    // that use the adb tracing session code.
+    //
+    // TODO (stevegolton): Move this setting to a common plugin that's shared
+    // between this recording plugin and any other plugins that require tracing
+    // capabilities.
+    setTracedSocket(tracedSetting.get());
+
     app.sidebar.addMenuItem({
-      section: 'navigation',
+      section: 'trace_files',
       text: 'Record new trace',
       href: '#!/record',
       icon: 'fiber_smart_record',
@@ -54,6 +78,16 @@ export default class implements PerfettoPlugin {
           app,
           getRecordingManager: () => this.getRecordingManager(app),
         });
+      },
+    });
+    app.commands.registerCommand({
+      id: 'dev.perfetto.RecordTraceV2.disconnectTarget',
+      name: 'Disconnect the current device',
+      callback: () => {
+        const recMgr = this.getRecordingManager(app);
+        if (recMgr.currentTarget) {
+          recMgr.currentTarget.disconnect();
+        }
       },
     });
   }
@@ -76,15 +110,19 @@ export default class implements PerfettoPlugin {
         targetSelectionPage(recMgr),
         bufferConfigPage(recMgr),
         instructionsPage(recMgr),
-        savedConfigsPage(recMgr),
 
-        chromeRecordSection(() => chromeProvider.getChromeCategories()),
+        chromeRecordSection(
+          () => chromeProvider.getTrackEventDescriptor(),
+          () => recMgr.currentPlatform,
+        ),
         cpuRecordSection(),
         gpuRecordSection(),
         powerRecordSection(),
         memoryRecordSection(),
         androidRecordSection(),
+        perfettoSDKRecordSection(),
         stackSamplingRecordSection(),
+        networkRecordSection(),
         advancedRecordSection(),
       );
       recMgr.restorePluginStateFromLocalstorage();

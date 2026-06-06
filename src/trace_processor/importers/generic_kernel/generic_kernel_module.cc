@@ -31,9 +31,11 @@ GenericKernelModule::GenericKernelModule(
     ProtoImporterModuleContext* module_context,
     TraceProcessorContext* context)
     : ProtoImporterModule(module_context), parser_(context) {
+  RegisterForField(TracePacket::kGenericKernelCpuFreqEventFieldNumber);
+  RegisterForField(TracePacket::kGenericKernelProcessTreeFieldNumber);
   RegisterForField(TracePacket::kGenericKernelTaskStateEventFieldNumber);
   RegisterForField(TracePacket::kGenericKernelTaskRenameEventFieldNumber);
-  RegisterForField(TracePacket::kGenericKernelCpuFreqEventFieldNumber);
+  RegisterForField(TracePacket::kGenericGpuFrequencyEventFieldNumber);
 }
 
 void GenericKernelModule::ParseTracePacketData(
@@ -50,9 +52,16 @@ void GenericKernelModule::ParseTracePacketData(
       parser_.ParseGenericTaskRenameEvent(
           decoder.generic_kernel_task_rename_event());
       return;
+    case TracePacket::kGenericKernelProcessTreeFieldNumber:
+      parser_.ParseGenericProcessTree(decoder.generic_kernel_process_tree());
+      return;
     case TracePacket::kGenericKernelCpuFreqEventFieldNumber:
       parser_.ParseGenericCpuFrequencyEvent(
           ts, decoder.generic_kernel_cpu_freq_event());
+      return;
+    case TracePacket::kGenericGpuFrequencyEventFieldNumber:
+      parser_.ParseGenericGpuFrequencyEvent(
+          ts, decoder.generic_gpu_frequency_event());
       return;
   }
 }

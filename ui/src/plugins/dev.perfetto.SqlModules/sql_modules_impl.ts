@@ -13,7 +13,7 @@
 // limitations under the License.
 
 import {z} from 'zod';
-import {
+import type {
   SqlModules,
   SqlColumn,
   SqlFunction,
@@ -23,35 +23,181 @@ import {
   SqlPackage,
   SqlTable,
   SqlTableFunction,
-  SqlType,
-  TableAndColumn,
-  createTableColumnFromPerfettoSql,
 } from './sql_modules';
-import {SqlTableDescription} from '../../components/widgets/sql/table/table_description';
-import {TableColumn} from '../../components/widgets/sql/table/table_column';
+import type {SqlTableDefinition} from '../../components/widgets/sql/table/table_description';
+import type {TableColumn} from '../../components/widgets/sql/table/table_column';
+import type {Trace} from '../../public/trace';
+import {
+  parsePerfettoSqlTypeFromString,
+  type PerfettoSqlType,
+} from '../../trace_processor/perfetto_sql_type';
+import {unwrapResult} from '../../base/result';
+import {createTableColumn} from '../../components/widgets/sql/table/columns';
+
+// Runs a data availability check query (wrapped by check_to_query in Python).
+// The query is `SELECT EXISTS(...) AS has_data` which always returns one row.
+// Returns true if data is present, false if not or if the query fails.
+async function runDataCheck(trace: Trace, sql: string): Promise<boolean> {
+  try {
+    const result = await trace.engine.query(sql);
+    // Use iter() to avoid type checking issues with VARINT
+    const iter = result.iter({});
+    iter.next();
+    const hasDataValue = iter.get('has_data');
+    return typeof hasDataValue === 'bigint'
+      ? hasDataValue !== 0n
+      : Number(hasDataValue) !== 0;
+  } catch (_e) {
+    // If query fails, assume no data
+    return false;
+  }
+}
 
 export class SqlModulesImpl implements SqlModules {
   readonly packages: SqlPackage[];
+  private disabledModules: Set<string> = new Set();
+  private disabledTables: Set<string> = new Set();
+  private tablesWithChecks: Set<string> = new Set();
+  private initPromise: Promise<void> | undefined;
+  private readonly startInit: () => Promise<void>;
 
-  constructor(docs: SqlModulesDocsSchema) {
-    this.packages = docs.map((json) => new StdlibPackageImpl(json));
+  constructor(trace: Trace, docs: SqlModulesDocsSchema) {
+    this.packages = docs.map((json) => new StdlibPackageImpl(trace, json));
+    // Capture initialization logic in a closure to avoid storing trace/docs
+    this.startInit = () => this.computeDisabledModules(trace, docs);
   }
 
-  findAllTablesWithLinkedId(tableAndColumn: TableAndColumn): SqlTable[] {
-    const linkedIdTables: SqlTable[] = [];
-    for (const t of this.listTables()) {
-      const allLinkedCols = t.linkedIdColumns;
-      if (
-        allLinkedCols.find(
-          (c) =>
-            c.type.tableAndColumn &&
-            c.type.tableAndColumn.isEqual(tableAndColumn),
-        )
-      ) {
-        linkedIdTables.push(t);
+  ensureInitialized(): Promise<void> {
+    if (this.initPromise === undefined) {
+      this.initPromise = this.startInit();
+    }
+    return this.initPromise;
+  }
+
+  async waitForInit(): Promise<void> {
+    await this.ensureInitialized();
+  }
+
+  private async computeDisabledModules(
+    trace: Trace,
+    docs: SqlModulesDocsSchema,
+  ): Promise<void> {
+    // Build dependency graph: module -> modules that include it
+    const dependents = new Map<string, Set<string>>();
+    const modulesWithChecks = new Map<string, string>();
+
+    for (const pkg of docs) {
+      for (const mod of pkg.modules) {
+        const moduleName = mod.module_name;
+
+        // Store data check SQL if present
+        if (mod.data_check_sql) {
+          modulesWithChecks.set(moduleName, mod.data_check_sql);
+        }
+
+        // Build reverse dependency graph
+        if (mod.includes) {
+          for (const includedModule of mod.includes) {
+            if (!dependents.has(includedModule)) {
+              dependents.set(includedModule, new Set());
+            }
+            dependents.get(includedModule)!.add(moduleName);
+          }
+        }
       }
     }
-    return linkedIdTables;
+
+    // Check data availability for modules with checks
+    const missingDataModules = new Set<string>();
+    // Track modules whose trace checks explicitly passed (have data)
+    const hasDataModules = new Set<string>();
+    for (const [moduleName, checkSql] of modulesWithChecks) {
+      const hasData = await runDataCheck(trace, checkSql);
+      if (hasData) {
+        hasDataModules.add(moduleName);
+      } else {
+        missingDataModules.add(moduleName);
+      }
+    }
+
+    // Compute "protected" modules: modules with passing checks AND all modules
+    // that depend on them (transitively). These should not be disabled by
+    // dependency propagation since they have access to data through at least
+    // one dependency with a passing trace check.
+    const protectedModules = new Set(hasDataModules);
+    const protectedQueue = Array.from(hasDataModules);
+
+    while (protectedQueue.length > 0) {
+      const current = protectedQueue.shift()!;
+      const deps = dependents.get(current);
+
+      if (deps) {
+        for (const dependent of deps) {
+          if (!protectedModules.has(dependent)) {
+            protectedModules.add(dependent);
+            protectedQueue.push(dependent);
+          }
+        }
+      }
+    }
+
+    // BFS to find all transitive dependents of modules with missing data
+    // Skip disabling protected modules (those with passing checks or that
+    // depend on modules with passing checks)
+    const queue = Array.from(missingDataModules);
+    const disabled = new Set(missingDataModules);
+
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      const deps = dependents.get(current);
+
+      if (deps) {
+        for (const dependent of deps) {
+          if (!disabled.has(dependent) && !protectedModules.has(dependent)) {
+            disabled.add(dependent);
+            queue.push(dependent);
+          }
+        }
+      }
+    }
+
+    this.disabledModules = disabled;
+
+    // Run per-table data checks for tables that have their own check SQL.
+    // This provides finer granularity than module-level checks.
+    const tableChecks: Array<{name: string; sql: string}> = [];
+    for (const pkg of this.packages) {
+      for (const mod of pkg.modules) {
+        for (const table of mod.tables) {
+          if (table.dataCheckSql) {
+            this.tablesWithChecks.add(table.name);
+            tableChecks.push({name: table.name, sql: table.dataCheckSql});
+          }
+        }
+      }
+    }
+
+    for (const {name, sql} of tableChecks) {
+      const hasData = await runDataCheck(trace, sql);
+      if (!hasData) {
+        this.disabledTables.add(name);
+      }
+    }
+  }
+
+  isModuleDisabled(moduleName: string): boolean {
+    return this.disabledModules.has(moduleName);
+  }
+
+  tablePassedDataCheck(tableName: string): boolean | undefined {
+    if (!this.tablesWithChecks.has(tableName)) {
+      return undefined;
+    }
+    return !this.disabledTables.has(tableName);
+  }
+
+  getDisabledModules(): ReadonlySet<string> {
+    return this.disabledModules;
   }
 
   getTable(tableName: string): SqlTable | undefined {
@@ -91,11 +237,11 @@ export class StdlibPackageImpl implements SqlPackage {
   readonly name: string;
   readonly modules: SqlModule[];
 
-  constructor(docs: DocsPackageSchemaType) {
+  constructor(trace: Trace, docs: DocsPackageSchemaType) {
     this.name = docs.name;
     this.modules = [];
     for (const moduleJson of docs.modules) {
-      this.modules.push(new StdlibModuleImpl(moduleJson));
+      this.modules.push(new StdlibModuleImpl(trace, moduleJson));
     }
   }
 
@@ -129,11 +275,11 @@ export class StdlibPackageImpl implements SqlPackage {
     return undefined;
   }
 
-  getSqlTableDescription(tableName: string): SqlTableDescription | undefined {
+  getSqlTableDefinition(tableName: string): SqlTableDefinition | undefined {
     for (const module of this.modules) {
       for (const t of module.tables) {
         if (t.name == tableName) {
-          return module.getSqlTableDescription(tableName);
+          return module.getSqlTableDefinition(tableName);
         }
       }
     }
@@ -143,19 +289,25 @@ export class StdlibPackageImpl implements SqlPackage {
 
 export class StdlibModuleImpl implements SqlModule {
   readonly includeKey: string;
+  readonly tags: string[];
   readonly tables: SqlTable[];
   readonly functions: SqlFunction[];
   readonly tableFunctions: SqlTableFunction[];
   readonly macros: SqlMacro[];
+  readonly dataCheckSql?: string;
+  readonly includes: string[];
 
-  constructor(docs: DocsModuleSchemaType) {
+  constructor(trace: Trace, docs: DocsModuleSchemaType) {
     this.includeKey = docs.module_name;
+    this.tags = docs.tags;
+    this.dataCheckSql = docs.data_check_sql ?? undefined;
+    this.includes = docs.includes ?? [];
 
     const neededInclude = this.includeKey.startsWith('prelude')
       ? undefined
       : this.includeKey;
     this.tables = docs.data_objects.map(
-      (json) => new SqlTableImpl(json, neededInclude),
+      (json) => new SqlTableImpl(trace, json, neededInclude),
     );
 
     this.functions = docs.functions.map((json) => new StdlibFunctionImpl(json));
@@ -174,7 +326,7 @@ export class StdlibModuleImpl implements SqlModule {
     return undefined;
   }
 
-  getSqlTableDescription(tableName: string): SqlTableDescription | undefined {
+  getSqlTableDefinition(tableName: string): SqlTableDefinition | undefined {
     const sqlTable = this.getTable(tableName);
     if (sqlTable === undefined) {
       return undefined;
@@ -182,7 +334,10 @@ export class StdlibModuleImpl implements SqlModule {
     return {
       imports: [this.includeKey],
       name: sqlTable.name,
-      columns: sqlTable.getTableColumns(),
+      columns: sqlTable.columns.map((col) => ({
+        column: col.name,
+        type: col.type,
+      })),
     };
   }
 }
@@ -216,7 +371,9 @@ class StdlibTableFunctionImpl implements SqlTableFunction {
     this.summaryDesc = docs.summary_desc;
     this.description = docs.desc;
     this.args = docs.args.map((json) => new StdlibFunctionArgImpl(json));
-    this.returnCols = docs.cols.map((json) => new StdlibColumnImpl(json));
+    this.returnCols = docs.cols.map(
+      (json) => new StdlibColumnImpl(json, this.name),
+    );
   }
 }
 
@@ -243,82 +400,53 @@ class SqlTableImpl implements SqlTable {
   includeKey?: string;
   description: string;
   type: string;
+  importance?: 'core' | 'high' | 'mid' | 'low';
+  dataCheckSql?: string;
   columns: SqlColumn[];
   idColumn: SqlColumn | undefined;
-  linkedIdColumns: SqlColumn[];
-  joinIdColumns: SqlColumn[];
 
-  constructor(docs: DocsDataObjectSchemaType, includeKey: string | undefined) {
+  constructor(
+    readonly trace: Trace,
+    docs: DocsDataObjectSchemaType,
+    includeKey: string | undefined,
+  ) {
     this.name = docs.name;
     this.includeKey = includeKey;
     this.description = docs.desc;
     this.type = docs.type;
-    this.columns = docs.cols.map((json) => new StdlibColumnImpl(json));
-
-    this.linkedIdColumns = [];
-    this.joinIdColumns = [];
-    for (const c of this.columns) {
-      if (c.type.name === 'id') {
-        this.idColumn = c;
-        continue;
-      }
-      if (c.type.shortName === 'id') {
-        this.linkedIdColumns.push(c);
-        continue;
-      }
-      if (c.type.shortName === 'joinid') {
-        this.joinIdColumns.push(c);
-        continue;
-      }
-    }
-  }
-
-  getIdColumns(): SqlColumn[] {
-    return this.columns.filter((c) => c.type.shortName === 'id');
-  }
-
-  getJoinIdColumns(): SqlColumn[] {
-    return this.columns.filter((c) => c.type.shortName === 'joinid');
-  }
-
-  getIdTables(): TableAndColumn[] {
-    return this.getIdColumns()
-      .map((c) => c.type.tableAndColumn)
-      .filter((tAndC) => tAndC !== undefined) as TableAndColumn[];
-  }
-
-  getJoinIdTables(): TableAndColumn[] {
-    return this.getJoinIdColumns()
-      .map((c) => c.type.tableAndColumn)
-      .filter((tAndC) => tAndC !== undefined) as TableAndColumn[];
+    this.importance = docs.importance ?? undefined;
+    this.dataCheckSql = docs.data_check_sql ?? undefined;
+    this.columns = docs.cols.map(
+      (json) => new StdlibColumnImpl(json, this.name),
+    );
   }
 
   getTableColumns(): TableColumn[] {
     return this.columns.map((col) =>
-      createTableColumnFromPerfettoSql(col, this.name),
+      createTableColumn({
+        trace: this.trace,
+        column: col.name,
+        type: col.type,
+      }),
     );
   }
 }
 
 class StdlibColumnImpl implements SqlColumn {
   name: string;
-  type: SqlType;
+  type: PerfettoSqlType;
   description: string;
 
-  constructor(docs: DocsArgOrColSchemaType) {
-    this.type = {
-      name: docs.type.toLowerCase(),
-      shortName: docs.type.split('(')[0].toLowerCase(),
-      tableAndColumn:
-        docs.table && docs.column
-          ? new TableAndColumnImpl(
-              docs.table.toLowerCase(),
-              docs.column.toLowerCase(),
-            )
-          : undefined,
-    };
-    this.description = docs.desc;
+  constructor(docs: DocsArgOrColSchemaType, tableName: string) {
     this.name = docs.name;
+    this.type = unwrapResult(
+      parsePerfettoSqlTypeFromString({
+        type: docs.type,
+        table: tableName,
+        column: this.name,
+      }),
+    );
+    this.description = docs.desc;
   }
 }
 
@@ -331,18 +459,6 @@ class StdlibFunctionArgImpl implements SqlArgument {
     this.type = docs.type;
     this.description = docs.desc;
     this.name = docs.name;
-  }
-}
-
-export class TableAndColumnImpl implements TableAndColumn {
-  table: string;
-  column: string;
-  constructor(table: string, column: string) {
-    this.table = table;
-    this.column = column;
-  }
-  isEqual(o: TableAndColumn): boolean {
-    return o.table === this.table && o.column === this.column;
   }
 }
 
@@ -360,6 +476,8 @@ const DATA_OBJECT_SCHEMA = z.object({
   desc: z.string(),
   summary_desc: z.string(),
   type: z.string(),
+  importance: z.enum(['core', 'high', 'mid', 'low']).nullish(),
+  data_check_sql: z.string().nullish(),
   cols: z.array(ARG_OR_COL_SCHEMA),
 });
 type DocsDataObjectSchemaType = z.infer<typeof DATA_OBJECT_SCHEMA>;
@@ -395,10 +513,13 @@ type DocsMacroSchemaType = z.infer<typeof MACRO_SCHEMA>;
 
 const MODULE_SCHEMA = z.object({
   module_name: z.string(),
+  tags: z.array(z.string()),
   data_objects: z.array(DATA_OBJECT_SCHEMA),
   functions: z.array(FUNCTION_SCHEMA),
   table_functions: z.array(TABLE_FUNCTION_SCHEMA),
   macros: z.array(MACRO_SCHEMA),
+  data_check_sql: z.string().nullish(),
+  includes: z.array(z.string()).nullish(),
 });
 type DocsModuleSchemaType = z.infer<typeof MODULE_SCHEMA>;
 

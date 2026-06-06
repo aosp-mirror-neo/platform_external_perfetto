@@ -1,6 +1,6 @@
 # ProtoZero design document
 
-ProtoZero is a zero-copy zero-alloc zero-syscall protobuf serialization libary
+ProtoZero is a zero-copy zero-alloc zero-syscall protobuf serialization library
 purposefully built for Perfetto's tracing use cases.
 
 ## Motivations
@@ -85,7 +85,7 @@ In order to generate ProtoZero stubs from proto you need to:
 
 ## Proto serialization
 
-The quickest way to undestand ProtoZero design principles is to start from a
+The quickest way to understand ProtoZero design principles is to start from a
 small example and compare the generated code between libprotobuf and ProtoZero.
 
 ```protobuf
