@@ -1887,6 +1887,7 @@ perfetto_cc_library(
 perfetto_cc_library(
     name = "src_base_base",
     srcs = [
+        ":src_base_check_cpu_optimizations",
         "src/base/android_utils.cc",
         "src/base/base64.cc",
         "src/base/cpu_info.cc",
@@ -1938,6 +1939,14 @@ perfetto_cc_library(
     deps = [
     ] + PERFETTO_CONFIG.deps.base_platform,
     linkstatic = True,
+)
+
+# GN target: //src/base:check_cpu_optimizations
+perfetto_filegroup(
+    name = "src_base_check_cpu_optimizations",
+    srcs = [
+        "src/base/check_cpu_optimizations.cc",
+    ],
 )
 
 # GN target: //src/base:clock_snapshots
@@ -3731,6 +3740,7 @@ perfetto_filegroup(
         "src/trace_processor/perfetto_sql/stdlib/android/cujs/base.sql",
         "src/trace_processor/perfetto_sql/stdlib/android/cujs/boundaries.sql",
         "src/trace_processor/perfetto_sql/stdlib/android/cujs/cuj_frame_counters.sql",
+        "src/trace_processor/perfetto_sql/stdlib/android/cujs/frames.sql",
         "src/trace_processor/perfetto_sql/stdlib/android/cujs/relevant_slices.sql",
         "src/trace_processor/perfetto_sql/stdlib/android/cujs/sysui_cujs.sql",
         "src/trace_processor/perfetto_sql/stdlib/android/cujs/threads.sql",
@@ -6576,8 +6586,6 @@ perfetto_filegroup(
         "src/tracing/service/trace_buffer.h",
         "src/tracing/service/trace_buffer_v1.cc",
         "src/tracing/service/trace_buffer_v1.h",
-        "src/tracing/service/trace_buffer_v1_with_v2_shadow.cc",
-        "src/tracing/service/trace_buffer_v1_with_v2_shadow.h",
         "src/tracing/service/trace_buffer_v2.cc",
         "src/tracing/service/trace_buffer_v2.h",
         "src/tracing/service/tracing_service_endpoints_impl.cc",
