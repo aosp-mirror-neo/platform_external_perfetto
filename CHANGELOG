@@ -29,6 +29,8 @@ Unreleased:
       cpu via the new CounterDescriptor.scope field, mirroring
       perf_event scoping), with per-sample values as counter rows linked
       through the counter set, exactly like linux perf counters.
+    * Fixed malformed TrackEvent timestamps overflowing into large positive
+      values, which could crash the UI.
     * Added a client-server mode to `trace_processor_shell`: start a server
       over a unix socket (`server unix`) or WebSocket (`server http`) and
       connect a thin client with `--remote`.
@@ -57,6 +59,8 @@ Unreleased:
       `TrackEvent.Callstack` / `TrackEvent::Callstack` types must switch to
       `InlineCallstack`.
   UI:
+    * Improved flamegraphs with clearer direction and filter controls, frame
+      highlighting, and case-insensitive regular expression filtering.
     * Callstack sample tracks and flamegraphs now share one implementation
       over the stack_sample table. Tracks and area-selection flamegraph tabs
       remain separate per profiler source, while every source with recorded
