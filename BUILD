@@ -309,9 +309,9 @@ perfetto_cc_binary(
         ":include_perfetto_ext_base_base",
         ":include_perfetto_public_abi_base",
         ":include_perfetto_public_base",
+        ":src_perfetto_sql_analysis_analysis",
         ":src_perfetto_sql_intrinsic_macro_expansion",
         ":src_perfetto_sql_syntaqlite_syntaqlite",
-        ":src_tools_pfsql_lineage_resolver",
         ":src_trace_processor_util_json_parser",
         ":src_trace_processor_util_json_serializer",
         ":src_trace_processor_util_json_value",
@@ -461,6 +461,8 @@ perfetto_cc_library(
         ":src_trace_processor_plugins_ancestor_tables",
         ":src_trace_processor_plugins_android_framework_track_event_android_framework_track_event",
         ":src_trace_processor_plugins_android_framework_track_event_tables",
+        ":src_trace_processor_plugins_android_process_state_android_process_state",
+        ":src_trace_processor_plugins_android_process_state_tables",
         ":src_trace_processor_plugins_args_args",
         ":src_trace_processor_plugins_art_heap_graph_functions_art_heap_graph_functions",
         ":src_trace_processor_plugins_art_process_metadata_importer_art_process_metadata_importer",
@@ -775,6 +777,8 @@ perfetto_cc_library(
         ":src_trace_processor_plugins_ancestor_tables",
         ":src_trace_processor_plugins_android_framework_track_event_android_framework_track_event",
         ":src_trace_processor_plugins_android_framework_track_event_tables",
+        ":src_trace_processor_plugins_android_process_state_android_process_state",
+        ":src_trace_processor_plugins_android_process_state_tables",
         ":src_trace_processor_plugins_args_args",
         ":src_trace_processor_plugins_art_heap_graph_functions_art_heap_graph_functions",
         ":src_trace_processor_plugins_art_process_metadata_importer_art_process_metadata_importer",
@@ -2152,6 +2156,20 @@ perfetto_filegroup(
     ],
 )
 
+# GN target: //src/perfetto_sql/analysis:analysis
+perfetto_filegroup(
+    name = "src_perfetto_sql_analysis_analysis",
+    srcs = [
+        "src/perfetto_sql/analysis/program.cc",
+        "src/perfetto_sql/analysis/program.h",
+        "src/perfetto_sql/analysis/relation.cc",
+        "src/perfetto_sql/analysis/relation.h",
+        "src/perfetto_sql/analysis/source_tree.cc",
+        "src/perfetto_sql/analysis/source_tree.h",
+        "src/perfetto_sql/analysis/string_arena.h",
+    ],
+)
+
 # GN target: //src/perfetto_sql/syntaqlite:syntaqlite
 perfetto_filegroup(
     name = "src_perfetto_sql_syntaqlite_syntaqlite",
@@ -2421,21 +2439,14 @@ perfetto_filegroup(
     ],
 )
 
-# GN target: //src/tools/pfsql:lineage_resolver
-perfetto_filegroup(
-    name = "src_tools_pfsql_lineage_resolver",
-    srcs = [
-        "src/tools/pfsql/lineage_resolver.cc",
-        "src/tools/pfsql/lineage_resolver.h",
-    ],
-)
-
 # GN target: //src/tools/proto_merger:lib
 perfetto_filegroup(
     name = "src_tools_proto_merger_lib",
     srcs = [
         "src/tools/proto_merger/allowlist.cc",
         "src/tools/proto_merger/allowlist.h",
+        "src/tools/proto_merger/extension_proto_merger.cc",
+        "src/tools/proto_merger/extension_proto_merger.h",
         "src/tools/proto_merger/proto_file.cc",
         "src/tools/proto_merger/proto_file.h",
         "src/tools/proto_merger/proto_file_serializer.cc",
@@ -4445,6 +4456,35 @@ perfetto_cc_tp_tables(
         "src/trace_processor/plugins/android_framework_track_event/all_tables_fwd.h",
         "src/trace_processor/plugins/android_framework_track_event/tables_fwd.h",
         "src/trace_processor/plugins/android_framework_track_event/tables_py.h",
+    ],
+)
+
+# GN target: //src/trace_processor/plugins/android_process_state:android_process_state
+perfetto_filegroup(
+    name = "src_trace_processor_plugins_android_process_state_android_process_state",
+    srcs = [
+        "src/trace_processor/plugins/android_process_state/android_process_state.cc",
+        "src/trace_processor/plugins/android_process_state/android_process_state.h",
+        "src/trace_processor/plugins/android_process_state/android_process_state_module.cc",
+        "src/trace_processor/plugins/android_process_state/android_process_state_module.h",
+        "src/trace_processor/plugins/android_process_state/android_process_state_tracker.cc",
+        "src/trace_processor/plugins/android_process_state/android_process_state_tracker.h",
+    ],
+)
+
+# GN target: //src/trace_processor/plugins/android_process_state:tables
+perfetto_cc_tp_tables(
+    name = "src_trace_processor_plugins_android_process_state_tables",
+    srcs = [
+        "src/trace_processor/plugins/android_process_state/tables.py",
+    ],
+    deps = [
+        ":src_trace_processor_tables_tables_python",
+    ],
+    outs = [
+        "src/trace_processor/plugins/android_process_state/all_tables_fwd.h",
+        "src/trace_processor/plugins/android_process_state/tables_fwd.h",
+        "src/trace_processor/plugins/android_process_state/tables_py.h",
     ],
 )
 
@@ -11633,6 +11673,8 @@ perfetto_cc_library(
         ":src_trace_processor_plugins_ancestor_tables",
         ":src_trace_processor_plugins_android_framework_track_event_android_framework_track_event",
         ":src_trace_processor_plugins_android_framework_track_event_tables",
+        ":src_trace_processor_plugins_android_process_state_android_process_state",
+        ":src_trace_processor_plugins_android_process_state_tables",
         ":src_trace_processor_plugins_args_args",
         ":src_trace_processor_plugins_art_heap_graph_functions_art_heap_graph_functions",
         ":src_trace_processor_plugins_art_process_metadata_importer_art_process_metadata_importer",
@@ -11978,6 +12020,8 @@ perfetto_cc_binary(
         ":src_trace_processor_plugins_ancestor_tables",
         ":src_trace_processor_plugins_android_framework_track_event_android_framework_track_event",
         ":src_trace_processor_plugins_android_framework_track_event_tables",
+        ":src_trace_processor_plugins_android_process_state_android_process_state",
+        ":src_trace_processor_plugins_android_process_state_tables",
         ":src_trace_processor_plugins_args_args",
         ":src_trace_processor_plugins_art_heap_graph_functions_art_heap_graph_functions",
         ":src_trace_processor_plugins_art_process_metadata_importer_art_process_metadata_importer",
